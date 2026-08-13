@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# This repository has no backing services or wake-time repair work.
+printf 'Wyrd orb is ready.\n'
