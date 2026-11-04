@@ -31,8 +31,7 @@ bevy = { version = "0.19", default-features = false }
 wyrd = { package = "wyrd-for-games", path = "../wyrd-for-games", version = "0.4.0", default-features = false, features = ["std", "signal-f32"] }
 
 [dev-dependencies]
-# Drop-in Divan compatibility layer that lets CodSpeed instrument this suite.
-divan = { version = "4.7.0", package = "codspeed-divan-compat" }
+divan = "0.1"
 
 [[example]]
 name = "and_door"

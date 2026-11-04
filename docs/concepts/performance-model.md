@@ -89,9 +89,8 @@ cargo bench -p wyrd-for-games --no-default-features --features "std,signal-i32"
 ```
 
 The repository includes runtime chain, catalog, stateful, bind, and isolated evaluation benchmarks,
-plus a headless Bevy Sample → Loom → Apply benchmark. CodSpeed tracks the workspace’s default
-feature benchmark build; correctness CI covers the integer and `no_std` paths, but that is not an
-i32 performance measurement.
+plus a headless Bevy Sample → Loom → Apply benchmark, all run locally with Divan.
+Correctness CI covers the integer and `no_std` paths, but that is not an i32 performance measurement.
 
 Benchmark throughput counters report top-level timed operations: loom calls, host updates, binds,
 or pattern expansions. They do not report knot count. Benchmark names call out identity, endpoint,
