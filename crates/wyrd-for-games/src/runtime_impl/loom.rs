@@ -8,8 +8,12 @@ use crate::foundation::{
     is_truthy, CompareOp, FlagPriority, KnotId, PortSlot, Signal, SignalDomain, ONE, ZERO,
 };
 
-use crate::runtime_impl::bind::{Runtime, SenseSeed};
+use alloc::vec::Vec;
+
+use crate::runtime_impl::bind::{CompiledPlan, Runtime, SenseSeed, MAX_PORTS};
+use crate::runtime_impl::handles::{CmdId, HostPathId};
 use crate::runtime_impl::kind_tag::KindTag;
+use crate::runtime_impl::outbox::{Emit, SignalOutSample};
 
 #[allow(non_snake_case)]
 const fn PortSlot(value: u8) -> PortSlot {
@@ -22,14 +26,58 @@ impl Runtime {
     /// Order: zero unwired inputs → seed Constant / SignalIn / OnStart →
     /// topological eval of non-sense knots → acts append to the outbox.
     pub fn loom(&mut self) {
-        for &idx in &self.clear_port_idx {
+        let mut state = LoomState {
+            owner: self.owner,
+            sense_values: &self.sense_values,
+            port_vals: &mut self.port_vals,
+            prev_in: &mut self.prev_in,
+            prev_dec: &mut self.prev_dec,
+            counter: &mut self.counter,
+            flag: &mut self.flag,
+            timer_left: &mut self.timer_left,
+            on_start_done: &mut self.on_start_done,
+            delay_buf: &mut self.delay_buf,
+            delay_head: &mut self.delay_head,
+            out_signals: &mut self.out_signals,
+            out_emits: &mut self.out_emits,
+            dropped_emits: &mut self.dropped_emits,
+            rng: &mut self.rng,
+        };
+        state.settle(&self.plan);
+        // Phase 2 marks a completed loom pass; restore rejects checkpoints captured mid-settle.
+        self.phase = 2;
+    }
+}
+
+/// Disjoint execution borrows keep immutable table access independent of writes.
+/// This view owns no storage and never clones the plan's Arc.
+struct LoomState<'a> {
+    owner: usize,
+    sense_values: &'a [Signal],
+    port_vals: &'a mut [Signal],
+    prev_in: &'a mut Vec<Signal>,
+    prev_dec: &'a mut Vec<Signal>,
+    counter: &'a mut Vec<i32>,
+    flag: &'a mut Vec<bool>,
+    timer_left: &'a mut Vec<u16>,
+    on_start_done: &'a mut Vec<bool>,
+    delay_buf: &'a mut [Signal],
+    delay_head: &'a mut [u16],
+    out_signals: &'a mut Vec<SignalOutSample>,
+    out_emits: &'a mut Vec<Emit>,
+    dropped_emits: &'a mut usize,
+    rng: &'a mut u64,
+}
+
+impl LoomState<'_> {
+    fn settle(&mut self, plan: &CompiledPlan) {
+        for &idx in &plan.clear_port_idx {
             debug_assert!(idx < self.port_vals.len());
             self.port_vals[idx] = ZERO;
         }
 
-        let seed_n = self.sense_seeds.len();
-        for si in 0..seed_n {
-            match self.sense_seeds[si] {
+        for &seed in &plan.sense_seeds {
+            match seed {
                 SenseSeed::Constant { kid, value } => {
                     self.set_port_hot(kid, PortSlot::new(0), value);
                 }
@@ -50,41 +98,57 @@ impl Runtime {
             }
         }
 
-        let topo_len = self.topo.len();
-        for ti in 0..topo_len {
-            let kid = self.topo[ti];
+        for &kid in &plan.topo {
             let ki = usize::from(kid);
-            if self.kind_tags[ki].is_sense() {
+            let tag = plan.kind_tags[ki];
+            if tag.is_sense() {
                 continue;
             }
-            self.gather_inputs(kid);
-            self.eval_knot(kid);
+            self.gather_inputs(plan, kid);
+            self.eval_knot(plan, kid, tag);
         }
-        // Phase 2 marks a completed loom pass; restore rejects checkpoints captured mid-settle.
-        self.phase = 2;
+    }
+
+    #[inline]
+    fn get_port_hot(&self, knot: KnotId, slot: PortSlot) -> Signal {
+        self.port_vals[usize::from(knot) * MAX_PORTS + usize::from(slot)]
+    }
+
+    #[inline]
+    fn set_port_hot(&mut self, knot: KnotId, slot: PortSlot, value: Signal) {
+        self.port_vals[usize::from(knot) * MAX_PORTS + usize::from(slot)] = value;
+    }
+
+    fn next_rng_u32(&mut self) -> u32 {
+        let mut x = *self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *self.rng = x;
+        x as u32
     }
 
     /// Copy inbound edge values into this knot's In ports.
     ///
     /// Uses a stack temp when fan-in > 2 so reads stay stable if a knot fans into
     /// itself across slots (max ports per knot is 8).
-    fn gather_inputs(&mut self, kid: KnotId) {
+    fn gather_inputs(&mut self, plan: &CompiledPlan, kid: KnotId) {
         let ki = usize::from(kid);
-        let start = self.inbound_off[ki] as usize;
-        let end = self.inbound_off[ki + 1] as usize;
+        let start = plan.inbound_off[ki] as usize;
+        let end = plan.inbound_off[ki + 1] as usize;
         let n = end - start;
         if n == 0 {
             return;
         }
         if n == 1 {
-            let (f, fs, ts) = self.inbound_edges[start];
+            let (f, fs, ts) = plan.inbound_edges[start];
             let v = self.get_port_hot(f, fs);
             self.set_port_hot(kid, ts, v);
             return;
         }
         if n == 2 {
-            let (f0, fs0, ts0) = self.inbound_edges[start];
-            let (f1, fs1, ts1) = self.inbound_edges[start + 1];
+            let (f0, fs0, ts0) = plan.inbound_edges[start];
+            let (f1, fs1, ts1) = plan.inbound_edges[start + 1];
             let v0 = self.get_port_hot(f0, fs0);
             let v1 = self.get_port_hot(f1, fs1);
             self.set_port_hot(kid, ts0, v0);
@@ -93,7 +157,7 @@ impl Runtime {
         }
         let mut tmp: [(PortSlot, Signal); 8] = [(PortSlot::new(0), ZERO); 8];
         let n = n.min(8);
-        for (i, &(f, fs, ts)) in self.inbound_edges[start..start + n].iter().enumerate() {
+        for (i, &(f, fs, ts)) in plan.inbound_edges[start..start + n].iter().enumerate() {
             tmp[i] = (ts, self.get_port_hot(f, fs));
         }
         for &(ts, v) in tmp.iter().take(n) {
@@ -101,9 +165,8 @@ impl Runtime {
         }
     }
 
-    fn eval_knot(&mut self, kid: KnotId) {
+    fn eval_knot(&mut self, plan: &CompiledPlan, kid: KnotId, tag: KindTag) {
         let ki = usize::from(kid);
-        let tag = self.kind_tags[ki];
         match tag {
             KindTag::Sense => {}
             KindTag::Not => {
@@ -240,8 +303,8 @@ impl Runtime {
                 if ticks == 0 {
                     self.set_port_hot(kid, PortSlot::new(1), i);
                 } else {
-                    let len = self.delay_len[ki] as usize;
-                    let off = self.delay_off[ki] as usize;
+                    let len = plan.delay_len[ki] as usize;
+                    let off = plan.delay_off[ki] as usize;
                     let head = self.delay_head[ki] as usize;
                     let o = self.delay_buf[off + head];
                     self.delay_buf[off + head] = i;
@@ -568,8 +631,11 @@ impl Runtime {
             }
             KindTag::SignalOut => {
                 let v = self.get_port_hot(kid, PortSlot::new(0));
-                if let Some(path) = self.knots[ki].path {
-                    self.push_signal_out(path, v);
+                if let Some(path) = plan.knots[ki].path {
+                    self.out_signals.push(SignalOutSample {
+                        path: HostPathId::new(self.owner, path),
+                        value: v,
+                    });
                 }
             }
             KindTag::EmitCommand { enable_wired } => {
@@ -583,14 +649,34 @@ impl Runtime {
                 let payload = self.get_port_hot(kid, PortSlot::new(2));
                 let prev = self.prev_in[ki];
                 if !is_truthy(prev) && is_truthy(trig) && is_truthy(enable) {
-                    if let Some(cmd) = self.knots[ki].cmd {
-                        self.push_emit(cmd, payload);
+                    if let Some(cmd) = plan.knots[ki].cmd {
+                        push_emit(
+                            self.out_emits,
+                            self.dropped_emits,
+                            plan.max_emits_per_tick,
+                            CmdId::new(self.owner, cmd),
+                            payload,
+                        );
                     }
                 }
                 self.prev_in[ki] = trig;
             }
         }
     }
+}
+
+pub(crate) fn push_emit(
+    out: &mut Vec<Emit>,
+    dropped: &mut usize,
+    cap: u16,
+    cmd: CmdId,
+    payload: Signal,
+) {
+    if out.len() >= usize::from(cap) {
+        *dropped = dropped.saturating_add(1);
+        return;
+    }
+    out.push(Emit { cmd, payload });
 }
 
 fn compare(op: CompareOp, lhs: Signal, rhs: Signal) -> bool {
@@ -1057,7 +1143,7 @@ mod sense_dispatch_tests {
     use crate::BindOpts;
 
     #[test]
-    fn sense_dispatch_is_a_noop_after_seeding() {
+    fn sense_output_survives_settle() {
         let mut builder = Weave::builder("sense-dispatch").unwrap();
         builder
             .knot("constant", KnotKind::constant(ONE, SignalDomain::Bool))
@@ -1065,8 +1151,7 @@ mod sense_dispatch_tests {
         let mut runtime = Runtime::bind(builder.build().unwrap(), BindOpts::default()).unwrap();
         let kid = KnotId::try_from(0usize).unwrap();
 
-        runtime.set_port_hot(kid, PortSlot::new(0), ONE);
-        runtime.eval_knot(kid);
+        runtime.loom();
 
         assert_eq!(runtime.get_port_hot(kid, PortSlot::new(0)), ONE);
     }

@@ -424,22 +424,22 @@ impl Runtime {
             if !names.insert(name) {
                 return Err(PresetError::Duplicate { knot: name.clone() });
             }
-            let Some(id) = runtime.name_to_id.get(name).copied() else {
+            let Some(id) = runtime.plan.name_to_id.get(name).copied() else {
                 return Err(PresetError::Missing { knot: name.clone() });
             };
             match entry {
                 RuntimePresetEntry::Flag { .. }
                     if matches!(
-                        runtime.knots[usize::from(id)].kind,
+                        runtime.plan.knots[usize::from(id)].kind,
                         crate::foundation::KnotKind::Flag { .. }
                     ) => {}
                 RuntimePresetEntry::Counter { .. }
                     if matches!(
-                        runtime.knots[usize::from(id)].kind,
+                        runtime.plan.knots[usize::from(id)].kind,
                         crate::foundation::KnotKind::Counter
                     ) => {}
                 RuntimePresetEntry::Sense { value, .. } => {
-                    match runtime.knots[usize::from(id)].kind {
+                    match runtime.plan.knots[usize::from(id)].kind {
                         crate::foundation::KnotKind::SignalIn { domain }
                             if crate::runtime_impl::outbox::domain_value_is_valid(
                                 domain, *value,
@@ -478,7 +478,7 @@ impl Runtime {
                 | RuntimePresetEntry::Counter { knot, .. }
                 | RuntimePresetEntry::Sense { knot, .. } => knot,
             };
-            let id = runtime.name_to_id[name];
+            let id = runtime.plan.name_to_id[name];
             let index = usize::from(id);
             match entry {
                 RuntimePresetEntry::Flag { value, .. } => runtime.flag[index] = *value,
@@ -742,7 +742,7 @@ impl Runtime {
         if data.rng == 0 {
             return Err(RestoreError::InvalidRng);
         }
-        for (knot, resolved) in self.knots.iter().enumerate() {
+        for (knot, resolved) in self.plan.knots.iter().enumerate() {
             if let crate::foundation::KnotKind::Timer { ticks, .. } = resolved.kind {
                 let remaining = data.timer_left[knot];
                 if remaining > ticks {
@@ -807,9 +807,9 @@ impl Runtime {
         data: &RuntimeStateData,
     ) -> RuntimeStateReport {
         let mut entries = Vec::new();
-        for (name, id) in &self.name_to_id {
+        for (name, id) in &self.plan.name_to_id {
             let i = usize::from(*id);
-            match self.knots[i].kind {
+            match self.plan.knots[i].kind {
                 crate::foundation::KnotKind::SignalIn { .. } => {
                     entries.push(RuntimeStateEntry::Sense {
                         knot: name.clone(),
@@ -831,7 +831,7 @@ impl Runtime {
                     })
                 }
                 crate::foundation::KnotKind::Delay { ticks } => {
-                    let offset = usize::from(self.delay_off[i]);
+                    let offset = usize::from(self.plan.delay_off[i]);
                     let len = usize::from(ticks);
                     let head = usize::from(data.delay_head[i]);
                     let values = if len == 0 {

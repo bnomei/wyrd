@@ -1,8 +1,8 @@
 //! Runtime snapshot continuation and compatibility contracts.
 
 use wyrd::{
-    BindOpts, HostTime, KnotKind, RestoreError, Runtime, RuntimePreset, RuntimePresetEntry, Signal,
-    SignalDomain, Weave, ONE, ZERO,
+    BindOpts, CompileOpts, CompiledWeave, HostTime, KnotKind, RestoreError, Runtime, RuntimePreset,
+    RuntimePresetEntry, Signal, SignalDomain, Weave, ONE, ZERO,
 };
 
 fn weave(id: &str) -> Weave {
@@ -112,6 +112,103 @@ fn fingerprint_golden_value() {
     assert_eq!(runtime.runtime_fingerprint(), 0xddad_f76c_11e4_dd56);
     #[cfg(feature = "signal-i32")]
     assert_eq!(runtime.runtime_fingerprint(), 0xbf4d_e68c_0afa_1017);
+    let plan = CompiledWeave::compile(
+        weave("fingerprint-golden"),
+        CompileOpts {
+            max_emits_per_tick: 3,
+            ..CompileOpts::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan.instantiate(None).unwrap().runtime_fingerprint(),
+        runtime.runtime_fingerprint()
+    );
+}
+
+#[test]
+fn compiled_instances_keep_state_phase_and_outboxes_independent() {
+    let graph = weave("independent");
+    let plan = CompiledWeave::compile(graph.clone(), CompileOpts::default()).unwrap();
+    let mut a = plan.instantiate(None).unwrap();
+    let mut b = plan.instantiate(None).unwrap();
+    let mut control = Runtime::bind(graph, BindOpts::default()).unwrap();
+    for (t, input) in [ONE, ZERO, ONE, ZERO, ONE].into_iter().enumerate() {
+        tick(&mut a, t as u64, input);
+    }
+    assert!(b.outbox().signals().is_empty());
+    assert!(matches!(
+        b.restore(&b.snapshot()),
+        Err(RestoreError::InvalidPhase { .. })
+    ));
+    for t in 0..8 {
+        tick(&mut b, t, ZERO);
+        tick(&mut control, t, ZERO);
+        assert_eq!(outbox_values(&b), outbox_values(&control));
+        assert_eq!(
+            format!("{:?}", b.snapshot()),
+            format!("{:?}", control.snapshot())
+        );
+    }
+    b.restore(&a.snapshot()).unwrap();
+    assert_eq!(outbox_values(&b), (vec![], vec![], 0));
+    for t in 5..12 {
+        tick(&mut a, t, ZERO);
+        tick(&mut b, t, ZERO);
+        assert_eq!(outbox_values(&a), outbox_values(&b));
+    }
+}
+
+#[cfg(feature = "serde-json")]
+#[test]
+fn compiled_checkpoint_equivalence_and_rejection_atomicity() {
+    use wyrd::{runtime_state_from_json, runtime_state_to_json};
+    let graph = weave("checkpoint-equivalence");
+    let plan = CompiledWeave::compile(graph.clone(), CompileOpts::default()).unwrap();
+    let mut bound = Runtime::bind(graph, BindOpts::default()).unwrap();
+    let mut instance = plan.instantiate(None).unwrap();
+    for (t, input) in [ONE, ZERO, ZERO].into_iter().enumerate() {
+        tick(&mut bound, t as u64, input);
+        tick(&mut instance, t as u64, input);
+        assert_eq!(
+            runtime_state_to_json(&bound.snapshot()).unwrap(),
+            runtime_state_to_json(&instance.snapshot()).unwrap()
+        );
+    }
+    assert!(!instance.outbox().emits().is_empty());
+    let before = runtime_state_to_json(&instance.snapshot()).unwrap();
+    // FNV-1a of the exact v2 JSON captured from upstream 0ba00d9453998599,
+    // before compiled-plan sharing. This guards wire shape as well as values.
+    let digest = before.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    #[cfg(feature = "signal-f32")]
+    assert_eq!(digest, 0xbd5d_21e0_71c4_16b6);
+    #[cfg(feature = "signal-i32")]
+    assert_eq!(digest, 0xc238_5405_3c13_c91a);
+    let outbox_before = outbox_values(&instance);
+    let wire: serde_json::Value = serde_json::from_str(&before).unwrap();
+    for (field, value) in [
+        ("fingerprint", serde_json::json!(0)),
+        ("phase", serde_json::json!(1)),
+        ("rng", serde_json::json!(0)),
+        ("port_vals", serde_json::json!([])),
+        ("delay_head", serde_json::json!([0, 2, 0, 0, 0])),
+    ] {
+        let mut bad = wire.clone();
+        bad[field] = value;
+        let state = runtime_state_from_json(&bad.to_string()).unwrap();
+        assert!(instance.restore(&state).is_err(), "{field}");
+        assert_eq!(
+            runtime_state_to_json(&instance.snapshot()).unwrap(),
+            before,
+            "{field}"
+        );
+        assert_eq!(outbox_values(&instance), outbox_before, "{field}");
+    }
+    let state = runtime_state_from_json(&before).unwrap();
+    instance.restore(&state).unwrap();
+    assert_eq!(outbox_values(&instance), (vec![], vec![], 0));
 }
 
 #[test]

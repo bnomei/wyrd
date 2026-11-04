@@ -4,7 +4,7 @@ mod common;
 
 use common::signal_out_value;
 use wyrd::SignalDomain;
-use wyrd::{BindOpts, Runtime};
+use wyrd::{BindOpts, CompileOpts, CompiledWeave, Runtime};
 use wyrd::{HostTime, KnotKind, Seed, ONE, ZERO};
 use wyrd::{ValidationError, Weave};
 
@@ -48,6 +48,47 @@ fn same_seed_same_stream() {
         vals_b.push(signal_out_value(&b, "y"));
     }
     assert_eq!(vals_a, vals_b);
+}
+
+#[test]
+fn shared_plan_instances_have_independent_rng_and_reseed() {
+    let plan = CompiledWeave::compile(random_weave(false), CompileOpts::default()).unwrap();
+    let mut a = plan.instantiate(Some(Seed(42))).unwrap();
+    let mut b = plan.instantiate(Some(Seed(42))).unwrap();
+    let mut control = Runtime::bind(
+        random_weave(false),
+        BindOpts {
+            seed: Some(Seed(42)),
+            ..BindOpts::default()
+        },
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    for tick in 0..32 {
+        a.begin_frame(HostTime { tick });
+        a.loom();
+        expected.push(signal_out_value(&a, "y"));
+    }
+    // Advancing and reseeding a must not advance or reseed b's stream.
+    a.reseed(Seed(123));
+    for (tick, expected) in expected.into_iter().enumerate() {
+        b.begin_frame(HostTime { tick: tick as u64 });
+        control.begin_frame(HostTime { tick: tick as u64 });
+        b.loom();
+        control.loom();
+        assert_eq!(signal_out_value(&b, "y"), expected);
+        assert_eq!(signal_out_value(&b, "y"), signal_out_value(&control, "y"));
+    }
+    let checkpoint = b.snapshot();
+    a.restore(&checkpoint).unwrap();
+    assert!(a.outbox().signals().is_empty());
+    for tick in 32..48 {
+        a.begin_frame(HostTime { tick });
+        b.begin_frame(HostTime { tick });
+        a.loom();
+        b.loom();
+        assert_eq!(signal_out_value(&a, "y"), signal_out_value(&b, "y"));
+    }
 }
 
 #[test]

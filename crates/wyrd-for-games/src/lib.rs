@@ -98,11 +98,11 @@ pub mod runtime {
 
     pub use crate::runtime_impl::{
         append_commands, outbox_to_commands, tick_once, BindError, BindOpts, BindRestoreError,
-        CmdId, Emit, HandleError, Host, HostCommand, HostPathId, KnotHandle, NullHost, Outbox,
-        PortWriter, PresetError, Recipe, RecipeEndpoint, RecipeError, RecipeInstance,
-        RecipeResolveError, RestoreError, Runtime, RuntimePreset, RuntimePresetEntry, RuntimeState,
-        RuntimeStateEntry, RuntimeStateReport, Scenario, ScenarioError, ScriptedHost, SenseId,
-        SignalOutSample, RUNTIME_STATE_FORMAT_VERSION,
+        CmdId, CompileOpts, CompiledWeave, Emit, HandleError, Host, HostCommand, HostPathId,
+        KnotHandle, NullHost, Outbox, PortWriter, PresetError, Recipe, RecipeEndpoint, RecipeError,
+        RecipeInstance, RecipeResolveError, RestoreError, Runtime, RuntimePreset,
+        RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport, Scenario,
+        ScenarioError, ScriptedHost, SenseId, SignalOutSample, RUNTIME_STATE_FORMAT_VERSION,
     };
 }
 
@@ -140,9 +140,10 @@ pub use runtime_impl::{
 
 pub use runtime_impl::{
     append_commands, outbox_to_commands, tick_once, BindError, BindOpts, BindRestoreError, CmdId,
-    Emit, EmitCommandManifest, HandleError, Host, HostCommand, HostPathId, NullHost, Outbox,
-    PortWriter, PresetError, Recipe, RecipeEndpoint, RecipeError, RecipeInstance, RecipeManifest,
-    RecipeResolveError, RestoreError, Runtime, RuntimePreset, RuntimePresetEntry, RuntimeState,
-    RuntimeStateEntry, RuntimeStateReport, Scenario, ScenarioError, ScriptedHost, SenseId,
-    SignalInManifest, SignalOutManifest, SignalOutSample, RUNTIME_STATE_FORMAT_VERSION,
+    CompileOpts, CompiledWeave, Emit, EmitCommandManifest, HandleError, Host, HostCommand,
+    HostPathId, NullHost, Outbox, PortWriter, PresetError, Recipe, RecipeEndpoint, RecipeError,
+    RecipeInstance, RecipeManifest, RecipeResolveError, RestoreError, Runtime, RuntimePreset,
+    RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport, Scenario,
+    ScenarioError, ScriptedHost, SenseId, SignalInManifest, SignalOutManifest, SignalOutSample,
+    RUNTIME_STATE_FORMAT_VERSION,
 };

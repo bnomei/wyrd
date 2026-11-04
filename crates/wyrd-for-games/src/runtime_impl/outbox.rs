@@ -77,7 +77,7 @@ impl PortWriter<'_> {
             return Err(HandleError::ForeignRuntime { handle: "sense" });
         }
         let i = usize::from(id.index);
-        let domain = match self.rt.knots.get(i).map(|k| &k.kind) {
+        let domain = match self.rt.plan.knots.get(i).map(|k| &k.kind) {
             Some(crate::foundation::KnotKind::SignalIn { domain }) => *domain,
             _ => return Err(HandleError::InvalidSense { sense: id }),
         };

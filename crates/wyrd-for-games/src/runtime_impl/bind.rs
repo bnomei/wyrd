@@ -7,6 +7,7 @@
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 
+use alloc::sync::Arc;
 use std::collections::BTreeMap;
 use std::string::String;
 use std::vec::Vec;
@@ -59,37 +60,77 @@ impl Default for BindOpts {
 pub(crate) struct ResolvedKnot {
     pub(crate) kind: KnotKind,
     /// For SignalOut / Emit after intern
-    pub(crate) path: Option<HostPathId>,
-    pub(crate) cmd: Option<CmdId>,
+    pub(crate) path: Option<u16>,
+    pub(crate) cmd: Option<u16>,
 }
 
-/// Bound runtime: dense buffers, topo order, intern tables, stateful rune storage.
+/// Compilation policy shared by every instance of a weave.
+#[derive(Clone, Debug)]
+pub struct CompileOpts {
+    /// Validate the weave against this budget.
+    pub budget: Budget,
+    /// Maximum command emissions per frame (default 8).
+    pub max_emits_per_tick: u16,
+}
+
+impl Default for CompileOpts {
+    fn default() -> Self {
+        Self {
+            budget: Budget::default(),
+            max_emits_per_tick: 8,
+        }
+    }
+}
+
+/// Immutable executable graph. Clones and fresh runtimes share its compiled tables.
+///
+/// Compilation validates budgets and resolves names, ports, topology, dispatch and
+/// delay layouts once. Instantiation allocates only mutable state and outboxes;
+/// no runtime state or host handles are shared. Dropping this value does not
+/// invalidate its instances. Like [`Runtime`], this requires pointer-width atomics.
+#[derive(Clone)]
+pub struct CompiledWeave {
+    pub(crate) plan: Arc<CompiledPlan>,
+}
+
+pub(crate) struct CompiledPlan {
+    weave_id: String,
+    delay_buffer_len: usize,
+    act_signals: usize,
+    act_emits: usize,
+    pub(crate) delay_off: Vec<u16>,
+    pub(crate) delay_len: Vec<u16>,
+    pub(crate) max_emits_per_tick: u16,
+    pub(crate) seed_mix: u64,
+    state_fingerprint: u64,
+    pub(crate) knots: Vec<ResolvedKnot>,
+    /// Author name → dense knot index, in deterministic name order.
+    pub(crate) name_to_id: BTreeMap<String, KnotId>,
+    pub(crate) path_names: Vec<String>,
+    pub(crate) cmd_names: Vec<String>,
+    /// CSR inbound ranges; edges retain authored order within each destination.
+    pub(crate) inbound_off: Vec<u32>,
+    pub(crate) inbound_edges: Vec<(KnotId, PortSlot, PortSlot)>,
+    /// Absolute indices of unwired input ports zeroed each loom.
+    pub(crate) clear_port_idx: Vec<usize>,
+    pub(crate) topo: Vec<KnotId>,
+    /// Pre-specialized dispatch, including wiring-sensitive variants.
+    pub(crate) kind_tags: Vec<crate::runtime_impl::kind_tag::KindTag>,
+    /// Only Constant / SignalIn / OnStart, so loom need not scan every knot.
+    pub(crate) sense_seeds: Vec<SenseSeed>,
+}
+
+/// Bound runtime: shared executable graph and independently owned mutable state.
 ///
 /// Sole executable artifact after bind. Sample senses through [`PortWriter`],
 /// settle with [`Self::loom`], then read [`Self::outbox`].
 pub struct Runtime {
     pub(crate) owner: usize,
-    pub(crate) knots: Vec<ResolvedKnot>,
-    /// Author name → KnotId
-    pub(crate) name_to_id: BTreeMap<String, KnotId>,
-    pub(crate) path_names: Vec<String>,
-    pub(crate) cmd_names: Vec<String>,
-    /// CSR inbound: edges in `inbound_edges[inbound_off[ki]..inbound_off[ki+1]]`.
-    /// Each edge is (from_knot, from_slot, to_slot).
-    pub(crate) inbound_off: Vec<u32>,
-    pub(crate) inbound_edges: Vec<(KnotId, PortSlot, PortSlot)>,
-    /// Absolute `port_vals` indices of In ports to zero each loom (flat, bind-sized).
-    pub(crate) clear_port_idx: Vec<usize>,
-    pub(crate) topo: Vec<KnotId>,
-    /// Bind-time kind dispatch tags (one per knot; no per-tick from_kind).
-    pub(crate) kind_tags: Vec<crate::runtime_impl::kind_tag::KindTag>,
-    /// Only Constant / SignalIn / OnStart — loom seeds these without scanning all knots.
-    pub(crate) sense_seeds: Vec<SenseSeed>,
+    pub(crate) plan: Arc<CompiledPlan>,
     /// Host-fed sense outputs (SignalIn).
     pub(crate) sense_values: Vec<Signal>,
     /// Port value store: indexed by (knot_idx * MAX_PORTS + slot)
     pub(crate) port_vals: Vec<Signal>,
-    pub(crate) max_ports: usize,
     /// Knot state for stateful runes
     pub(crate) prev_in: Vec<Signal>,
     pub(crate) prev_dec: Vec<Signal>,
@@ -99,24 +140,19 @@ pub struct Runtime {
     pub(crate) on_start_done: Vec<bool>,
     /// Delay ring: flat buffer + per-knot (offset, len, head).
     pub(crate) delay_buf: Vec<Signal>,
-    pub(crate) delay_off: Vec<u16>,
-    pub(crate) delay_len: Vec<u16>,
     pub(crate) delay_head: Vec<u16>,
     pub(crate) out_signals: Vec<SignalOutSample>,
     pub(crate) out_emits: Vec<Emit>,
     pub(crate) dropped_emits: usize,
-    pub(crate) max_emits_per_tick: u16,
     pub(crate) tick: u64,
     pub(crate) phase: u8,
     /// Deterministic xorshift state for Random knots (never zero).
     pub(crate) rng: u64,
-    /// `fnv1a64(weave.id)` mixed into seeds at bind and [`Self::reseed`].
-    pub(crate) seed_mix: u64,
-    /// Immutable graph and bind-policy fingerprint, computed once at bind.
+    /// Copy of the plan fingerprint, preserving the existing const accessor.
     pub(crate) state_fingerprint: u64,
 }
 
-const MAX_PORTS: usize = 8;
+pub(crate) const MAX_PORTS: usize = 8;
 static NEXT_RUNTIME_OWNER: AtomicUsize = AtomicUsize::new(1);
 
 fn fnv1a64(data: &[u8]) -> u64 {
@@ -142,12 +178,11 @@ fn dense_knot_id(index: usize, weave_id: &str) -> Result<KnotId, BindError> {
 
 /// Intern a SignalOut path while preserving compact host-path ids.
 fn intern_host_path(
-    owner: usize,
     path: &str,
-    path_index: &mut BTreeMap<String, HostPathId>,
+    path_index: &mut BTreeMap<String, u16>,
     path_names: &mut Vec<String>,
     weave_id: &str,
-) -> Result<HostPathId, BindError> {
+) -> Result<u16, BindError> {
     if let Some(id) = path_index.get(path) {
         return Ok(*id);
     }
@@ -157,7 +192,7 @@ fn intern_host_path(
         resource: "host path",
         count: path_names.len() + 1,
     })?;
-    let id = HostPathId::new(owner, index);
+    let id = index;
     path_names.push(String::from(path));
     path_index.insert(String::from(path), id);
     Ok(id)
@@ -165,12 +200,11 @@ fn intern_host_path(
 
 /// Intern an EmitCommand name while preserving compact command ids.
 fn intern_command(
-    owner: usize,
     name: &str,
-    cmd_index: &mut BTreeMap<String, CmdId>,
+    cmd_index: &mut BTreeMap<String, u16>,
     cmd_names: &mut Vec<String>,
     weave_id: &str,
-) -> Result<CmdId, BindError> {
+) -> Result<u16, BindError> {
     if let Some(id) = cmd_index.get(name) {
         return Ok(*id);
     }
@@ -180,7 +214,7 @@ fn intern_command(
         resource: "command",
         count: cmd_names.len() + 1,
     })?;
-    let id = CmdId::new(owner, index);
+    let id = index;
     cmd_names.push(String::from(name));
     cmd_index.insert(String::from(name), id);
     Ok(id)
@@ -228,14 +262,14 @@ fn delay_buffer_layout(
     Ok((offset, new_len))
 }
 
-impl Runtime {
+impl CompiledWeave {
     /// Validate and consume a weave into dense executable state.
     ///
     /// # Errors
     ///
     /// Returns [`BindError`] when budget validation fails, dense capacity is
     /// exceeded, a port cannot be resolved, or topo order cannot be built.
-    pub fn bind(weave: Weave, opts: BindOpts) -> Result<Self, BindError> {
+    pub fn compile(weave: Weave, opts: CompileOpts) -> Result<Self, BindError> {
         let weave_id = String::from(weave.id());
         validate(&weave, &opts.budget).map_err(|source| BindError::InvalidWeave {
             weave_id: weave_id.clone(),
@@ -249,7 +283,11 @@ impl Runtime {
     ///
     /// Keeping this phase separate makes the defensive error handling below
     /// testable without exposing a way to bypass validation to callers.
-    fn bind_validated(weave: Weave, opts: BindOpts, weave_id: String) -> Result<Self, BindError> {
+    fn bind_validated(
+        weave: Weave,
+        opts: CompileOpts,
+        weave_id: String,
+    ) -> Result<Self, BindError> {
         Self::bind_validated_with_preinterned_names(weave, opts, weave_id, Vec::new(), Vec::new())
     }
 
@@ -261,17 +299,14 @@ impl Runtime {
     /// → compute the immutable state fingerprint.
     fn bind_validated_with_preinterned_names(
         weave: Weave,
-        opts: BindOpts,
+        opts: CompileOpts,
         weave_id: String,
         mut path_names: Vec<String>,
         mut cmd_names: Vec<String>,
     ) -> Result<Self, BindError> {
-        let owner = NEXT_RUNTIME_OWNER.fetch_add(1, Ordering::Relaxed);
-        reserve_owner(owner, &weave_id)?;
-
         let mut name_to_id = BTreeMap::new();
-        let mut path_index: BTreeMap<String, HostPathId> = BTreeMap::new();
-        let mut cmd_index: BTreeMap<String, CmdId> = BTreeMap::new();
+        let mut path_index: BTreeMap<String, u16> = BTreeMap::new();
+        let mut cmd_index: BTreeMap<String, u16> = BTreeMap::new();
 
         let mut knots = Vec::with_capacity(weave.knots().len());
         for (i, k) in weave.knots().iter().enumerate() {
@@ -281,7 +316,6 @@ impl Runtime {
             let (path, cmd) = match &k.kind {
                 KnotKind::SignalOut { path, .. } => (
                     Some(intern_host_path(
-                        owner,
                         path,
                         &mut path_index,
                         &mut path_names,
@@ -292,7 +326,6 @@ impl Runtime {
                 KnotKind::EmitCommand { name } => (
                     None,
                     Some(intern_command(
-                        owner,
                         name,
                         &mut cmd_index,
                         &mut cmd_names,
@@ -428,28 +461,22 @@ impl Runtime {
             }
         }
 
-        let mut delay_buf = Vec::new();
+        let mut delay_buffer_len = 0;
         let mut delay_off = alloc::vec![0u16; n];
         let mut delay_len = alloc::vec![0u16; n];
-        let delay_head = alloc::vec![0u16; n];
         for (i, k) in knots.iter().enumerate() {
             if let KnotKind::Delay { ticks } = k.kind {
                 let len = ticks as usize;
                 if len > 0 {
-                    let (offset, new_len) = delay_buffer_layout(delay_buf.len(), len, &weave_id)?;
+                    let (offset, new_len) = delay_buffer_layout(delay_buffer_len, len, &weave_id)?;
                     delay_off[i] = offset;
                     delay_len[i] = ticks;
-                    delay_buf.resize(new_len, ZERO);
+                    delay_buffer_len = new_len;
                 }
             }
         }
 
-        let out_signals = Vec::with_capacity(act_signals);
-        let out_emits = Vec::with_capacity(act_emits.min(usize::from(opts.max_emits_per_tick)));
-
-        let base = opts.seed.unwrap_or(Seed(0xC0FF_EE00_D15C_AFEDu64));
         let seed_mix = fnv1a64(weave.id().as_bytes());
-        let rng = (base.0 ^ seed_mix) | 1;
         let state_fingerprint = crate::runtime_impl::runtime_state::runtime_fingerprint_for(
             &knots,
             &threads,
@@ -457,66 +484,104 @@ impl Runtime {
             &cmd_names,
             opts.max_emits_per_tick,
             seed_mix,
-            opts.seed,
+            None,
         );
 
+        Ok(Self {
+            plan: Arc::new(CompiledPlan {
+                weave_id,
+                delay_buffer_len,
+                act_signals,
+                act_emits,
+                knots,
+                name_to_id,
+                path_names,
+                cmd_names,
+                inbound_off,
+                inbound_edges,
+                clear_port_idx,
+                topo,
+                kind_tags,
+                sense_seeds,
+                delay_off,
+                delay_len,
+                max_emits_per_tick: opts.max_emits_per_tick,
+                seed_mix,
+                state_fingerprint,
+            }),
+        })
+    }
+
+    /// Allocate fresh state without recompiling the graph. Handles are unique to this instance.
+    /// `None` uses the same default seed as [`BindOpts::default`]; supplied seeds
+    /// are mixed with the weave id. Every instance starts with empty outboxes.
+    ///
+    /// # Errors
+    /// Returns [`BindError`] if the runtime owner-token space is exhausted.
+    pub fn instantiate(&self, seed: Option<Seed>) -> Result<Runtime, BindError> {
+        #[allow(deprecated)] // fetch_update supports the crate's Rust 1.75 MSRV.
+        let owner = NEXT_RUNTIME_OWNER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
+                owner.checked_add(1)
+            })
+            .unwrap_or(usize::MAX);
+        reserve_owner(owner, &self.plan.weave_id)?;
+        let n = self.plan.knots.len();
+        let base = seed.unwrap_or(Seed(0xC0FF_EE00_D15C_AFEDu64));
         Ok(Runtime {
             owner,
-            knots,
-            name_to_id,
-            path_names,
-            cmd_names,
-            inbound_off,
-            inbound_edges,
-            clear_port_idx,
-            topo,
-            kind_tags,
-            sense_seeds,
+            plan: Arc::clone(&self.plan),
             sense_values: alloc::vec![ZERO; n],
             port_vals: alloc::vec![ZERO; n * MAX_PORTS],
-            max_ports: MAX_PORTS,
             prev_in: alloc::vec![ZERO; n],
             prev_dec: alloc::vec![ZERO; n],
             counter: alloc::vec![0; n],
             flag: alloc::vec![false; n],
             timer_left: alloc::vec![0; n],
             on_start_done: alloc::vec![false; n],
-            delay_buf,
-            delay_off,
-            delay_len,
-            delay_head,
-            out_signals,
-            out_emits,
+            delay_buf: alloc::vec![ZERO; self.plan.delay_buffer_len],
+            delay_head: alloc::vec![0; n],
+            out_signals: Vec::with_capacity(self.plan.act_signals),
+            out_emits: Vec::with_capacity(
+                self.plan
+                    .act_emits
+                    .min(usize::from(self.plan.max_emits_per_tick)),
+            ),
             dropped_emits: 0,
-            max_emits_per_tick: opts.max_emits_per_tick,
             tick: 0,
             phase: 0,
-            rng,
-            seed_mix,
-            state_fingerprint,
+            rng: (base.0 ^ self.plan.seed_mix) | 1,
+            state_fingerprint: self.plan.state_fingerprint,
         })
+    }
+}
+
+impl Runtime {
+    /// Compile a weave and allocate its first independent runtime.
+    ///
+    /// # Errors
+    /// Returns [`BindError`] for invalid graphs, exceeded budgets or capacities.
+    pub fn bind(weave: Weave, opts: BindOpts) -> Result<Self, BindError> {
+        CompiledWeave::compile(
+            weave,
+            CompileOpts {
+                budget: opts.budget,
+                max_emits_per_tick: opts.max_emits_per_tick,
+            },
+        )?
+        .instantiate(opts.seed)
     }
 
     /// Restore PRNG stream (room retry). Same mix as bind: `seed ^ fnv(weave.id) | 1`.
     pub fn reseed(&mut self, seed: Seed) {
-        self.rng = (seed.0 ^ self.seed_mix) | 1;
-    }
-
-    /// Next u32 from the bind-seeded xorshift64 stream (`rng` is never zero).
-    pub(crate) fn next_rng_u32(&mut self) -> u32 {
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng = x;
-        x as u32
+        self.rng = (seed.0 ^ self.plan.seed_mix) | 1;
     }
 
     /// Resolve a `SignalIn` author name to a dense sense id (setup only).
     pub fn sense_id(&self, name: &str) -> Option<SenseId> {
-        let knot = self.name_to_id.get(name).copied()?;
+        let knot = self.plan.name_to_id.get(name).copied()?;
         if !matches!(
-            self.knots.get(usize::from(knot))?.kind,
+            self.plan.knots.get(usize::from(knot))?.kind,
             KnotKind::SignalIn { .. }
         ) {
             return None;
@@ -526,14 +591,15 @@ impl Runtime {
 
     /// Resolve a required `SignalIn` knot for a typed recipe port.
     pub fn required_sense(&self, name: &str) -> Result<SenseId, RecipeResolveError> {
-        let Some(knot) = self.name_to_id.get(name).copied() else {
+        let Some(knot) = self.plan.name_to_id.get(name).copied() else {
             return Err(RecipeResolveError::Missing {
                 endpoint: RecipeEndpoint::SignalIn,
                 name: String::from(name),
             });
         };
         if !matches!(
-            self.knots
+            self.plan
+                .knots
                 .get(usize::from(knot))
                 .map(|resolved| &resolved.kind),
             Some(KnotKind::SignalIn { .. })
@@ -549,7 +615,8 @@ impl Runtime {
 
     /// Resolve an author knot name for checked tooling access.
     pub fn knot_id(&self, name: &str) -> Option<KnotHandle> {
-        self.name_to_id
+        self.plan
+            .name_to_id
             .get(name)
             .map(|knot| KnotHandle::new(self.owner, knot.get()))
     }
@@ -565,7 +632,8 @@ impl Runtime {
 
     /// Resolve a `SignalOut` path string interned at bind.
     pub fn path_id(&self, path: &str) -> Option<HostPathId> {
-        self.path_names
+        self.plan
+            .path_names
             .iter()
             .position(|p| p == path)
             .and_then(|i| u16::try_from(i).ok())
@@ -583,7 +651,8 @@ impl Runtime {
 
     /// Resolve an `EmitCommand` name interned at bind.
     pub fn cmd_id(&self, name: &str) -> Option<CmdId> {
-        self.cmd_names
+        self.plan
+            .cmd_names
             .iter()
             .position(|candidate| candidate == name)
             .and_then(|i| u16::try_from(i).ok())
@@ -602,7 +671,8 @@ impl Runtime {
     /// Interned path string for a dense host path id.
     pub fn path_name(&self, id: HostPathId) -> Result<&str, HandleError> {
         self.ensure_owner(id.owner, "host path")?;
-        self.path_names
+        self.plan
+            .path_names
             .get(usize::from(id.index))
             .map(|s| s.as_str())
             .ok_or(HandleError::InvalidHostPath { path: id })
@@ -611,7 +681,8 @@ impl Runtime {
     /// Interned emit command name for a dense command id.
     pub fn cmd_name(&self, id: CmdId) -> Result<&str, HandleError> {
         self.ensure_owner(id.owner, "command")?;
-        self.cmd_names
+        self.plan
+            .cmd_names
             .get(usize::from(id.index))
             .map(|s| s.as_str())
             .ok_or(HandleError::InvalidCommand { cmd: id })
@@ -652,7 +723,7 @@ impl Runtime {
 
     #[inline]
     pub(crate) fn port_index(&self, knot: KnotId, slot: PortSlot) -> usize {
-        usize::from(knot) * self.max_ports + usize::from(slot)
+        usize::from(knot) * MAX_PORTS + usize::from(slot)
     }
 
     /// Safe OOB-tolerant read (returns ZERO past end). Used by tests and host tooling.
@@ -665,7 +736,7 @@ impl Runtime {
         self.ensure_owner(knot.owner, "knot")?;
         let dense = KnotId::try_from(usize::from(knot.index))
             .map_err(|_| HandleError::InvalidKnot { knot })?;
-        let Some(resolved) = self.knots.get(usize::from(dense)) else {
+        let Some(resolved) = self.plan.knots.get(usize::from(dense)) else {
             return Err(HandleError::InvalidKnot { knot });
         };
         if !ports_of(&resolved.kind)
@@ -692,7 +763,7 @@ impl Runtime {
         self.ensure_owner(knot.owner, "knot")?;
         let dense = KnotId::try_from(usize::from(knot.index))
             .map_err(|_| HandleError::InvalidKnot { knot })?;
-        let Some(resolved) = self.knots.get(usize::from(dense)) else {
+        let Some(resolved) = self.plan.knots.get(usize::from(dense)) else {
             return Err(HandleError::InvalidKnot { knot });
         };
         if !ports_of(&resolved.kind)
@@ -743,24 +814,25 @@ impl Runtime {
     ///
     /// Bind-shape introspection for tests and tooling — not used on the settle hot path.
     pub fn kind_tag_count(&self) -> usize {
-        self.kind_tags.len()
+        self.plan.kind_tags.len()
     }
 
     /// Flat clear-index count (all In ports across the weave).
     ///
     /// Bind-shape introspection for tests and tooling — not used on the settle hot path.
     pub fn clear_port_index_count(&self) -> usize {
-        self.clear_port_idx.len()
+        self.plan.clear_port_idx.len()
     }
 
     /// CSR inbound edge count.
     ///
     /// Bind-shape introspection for tests and tooling — not used on the settle hot path.
     pub fn inbound_edge_count(&self) -> usize {
-        self.inbound_edges.len()
+        self.plan.inbound_edges.len()
     }
 
     /// Hot-path port read when `knot`/`slot` are bind-validated (in-range).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn get_port_hot(&self, knot: KnotId, slot: PortSlot) -> Signal {
         let i = self.port_index(knot, slot);
@@ -769,23 +841,12 @@ impl Runtime {
     }
 
     /// Hot-path port write when `knot`/`slot` are bind-validated.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn set_port_hot(&mut self, knot: KnotId, slot: PortSlot, v: Signal) {
         let i = self.port_index(knot, slot);
         debug_assert!(i < self.port_vals.len());
         self.port_vals[i] = v;
-    }
-
-    pub(crate) fn push_signal_out(&mut self, path: HostPathId, value: Signal) {
-        self.out_signals.push(SignalOutSample { path, value });
-    }
-
-    pub(crate) fn push_emit(&mut self, cmd: CmdId, payload: Signal) {
-        if self.out_emits.len() >= usize::from(self.max_emits_per_tick) {
-            self.dropped_emits = self.dropped_emits.saturating_add(1);
-            return;
-        }
-        self.out_emits.push(Emit { cmd, payload });
     }
 }
 
@@ -849,9 +910,9 @@ mod tests {
     }
 
     fn bind_unchecked(id: &str, knots: Vec<KnotDef>, threads: Vec<ThreadDef>) -> BindError {
-        Runtime::bind_validated(
+        CompiledWeave::bind_validated(
             unchecked_weave(id, knots, threads),
-            BindOpts::default(),
+            CompileOpts::default(),
             String::from(id),
         )
         .err()
@@ -886,12 +947,14 @@ mod tests {
         b.connect(from, to).unwrap();
         let weave = b.build().unwrap();
         let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
-        assert_eq!(rt.sense_seeds.len(), 2, "SignalIn + Constant only");
+        assert_eq!(rt.plan.sense_seeds.len(), 2, "SignalIn + Constant only");
         assert!(rt
+            .plan
             .sense_seeds
             .iter()
             .any(|s| matches!(s, SenseSeed::SignalIn { .. })));
         assert!(rt
+            .plan
             .sense_seeds
             .iter()
             .any(|s| matches!(s, SenseSeed::Constant { value, .. } if *value == ONE)));
@@ -912,9 +975,9 @@ mod tests {
             },
         )
         .unwrap();
-        let em = *rt.name_to_id.get("em").expect("em knot");
+        let em = *rt.plan.name_to_id.get("em").expect("em knot");
         assert!(matches!(
-            rt.kind_tags[usize::from(em)],
+            rt.plan.kind_tags[usize::from(em)],
             crate::runtime_impl::kind_tag::KindTag::EmitCommand {
                 enable_wired: false
             }
@@ -946,10 +1009,10 @@ mod tests {
             },
         )
         .unwrap();
-        let cmd = rt.knots[usize::from(*rt.name_to_id.get("em").unwrap())]
+        let cmd = rt.plan.knots[usize::from(*rt.plan.name_to_id.get("em").unwrap())]
             .cmd
             .unwrap();
-        assert_eq!(rt.cmd_name(cmd), Ok("fire"));
+        assert_eq!(rt.cmd_name(CmdId::new(rt.owner, cmd)), Ok("fire"));
         let invalid_cmd = CmdId::new(rt.owner, 99);
         assert_eq!(
             rt.cmd_name(invalid_cmd),
@@ -1017,7 +1080,13 @@ mod tests {
         let cmd = rt.cmd_id("fire").unwrap();
         rt.dropped_emits = usize::MAX;
 
-        rt.push_emit(cmd, ONE);
+        crate::runtime_impl::loom::push_emit(
+            &mut rt.out_emits,
+            &mut rt.dropped_emits,
+            rt.plan.max_emits_per_tick,
+            cmd,
+            ONE,
+        );
 
         assert_eq!(rt.dropped_emits, usize::MAX);
         assert!(rt.out_emits.is_empty());
@@ -1106,9 +1175,9 @@ mod tests {
         b.connect(from, to).unwrap();
         let weave = b.build().unwrap();
         let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
-        let d = *rt.name_to_id.get("d").expect("div knot");
+        let d = *rt.plan.name_to_id.get("d").expect("div knot");
         assert!(matches!(
-            rt.kind_tags[usize::from(d)],
+            rt.plan.kind_tags[usize::from(d)],
             crate::runtime_impl::kind_tag::KindTag::CalcDivLevelConst { divisor } if divisor == ONE
         ));
     }
@@ -1135,7 +1204,7 @@ mod tests {
         assert_eq!(rt.kind_tag_count(), weave.knots().len());
         assert_eq!(rt.clear_port_index_count(), 0);
         assert_eq!(rt.inbound_edge_count(), 2);
-        assert_eq!(rt.inbound_off.len(), weave.knots().len() + 1);
+        assert_eq!(rt.plan.inbound_off.len(), weave.knots().len() + 1);
         let n_id = KnotId::try_from(1usize).unwrap();
         rt.set_port_hot(n_id, PortSlot::new(0), ONE);
         assert_eq!(rt.get_port_hot(n_id, PortSlot::new(0)), ONE);
@@ -1263,7 +1332,6 @@ mod tests {
         let mut path_names = vec![String::new(); overflow_index];
         assert_eq!(
             intern_host_path(
-                1,
                 "overflow",
                 &mut path_index,
                 &mut path_names,
@@ -1280,7 +1348,6 @@ mod tests {
         let mut cmd_names = vec![String::new(); overflow_index];
         assert_eq!(
             intern_command(
-                1,
                 "overflow",
                 &mut cmd_index,
                 &mut cmd_names,
@@ -1314,7 +1381,7 @@ mod tests {
     #[test]
     fn preinterned_tables_propagate_path_and_command_capacity_errors() {
         let full_names = vec![String::new(); usize::from(u16::MAX) + 1];
-        let path_error = Runtime::bind_validated_with_preinterned_names(
+        let path_error = CompiledWeave::bind_validated_with_preinterned_names(
             unchecked_weave(
                 "path-capacity",
                 vec![knot(
@@ -1323,7 +1390,7 @@ mod tests {
                 )],
                 Vec::new(),
             ),
-            BindOpts::default(),
+            CompileOpts::default(),
             String::from("path-capacity"),
             full_names,
             Vec::new(),
@@ -1340,13 +1407,13 @@ mod tests {
         ));
 
         let full_names = vec![String::new(); usize::from(u16::MAX) + 1];
-        let command_error = Runtime::bind_validated_with_preinterned_names(
+        let command_error = CompiledWeave::bind_validated_with_preinterned_names(
             unchecked_weave(
                 "command-capacity",
                 vec![knot("emit", KnotKind::emit_command("too-many-commands"))],
                 Vec::new(),
             ),
-            BindOpts::default(),
+            CompileOpts::default(),
             String::from("command-capacity"),
             Vec::new(),
             full_names,
@@ -1387,9 +1454,9 @@ mod tests {
             .unwrap();
 
         let rt = Runtime::bind(b.build().unwrap(), BindOpts::default()).unwrap();
-        let div = rt.name_to_id["div"];
+        let div = rt.plan.name_to_id["div"];
         assert!(matches!(
-            rt.kind_tags[usize::from(div)],
+            rt.plan.kind_tags[usize::from(div)],
             crate::runtime_impl::kind_tag::KindTag::CalcDivLevel
         ));
     }
@@ -1404,12 +1471,15 @@ mod tests {
             )],
             Vec::new(),
         );
-        let runtime =
-            Runtime::bind_validated(weave, BindOpts::default(), String::from("unwired-divisor"))
-                .expect("the defensive bind phase can represent an unwired calc");
+        let runtime = CompiledWeave::bind_validated(
+            weave,
+            CompileOpts::default(),
+            String::from("unwired-divisor"),
+        )
+        .expect("the defensive bind phase can represent an unwired calc");
 
         assert!(matches!(
-            runtime.kind_tags[0],
+            runtime.plan.kind_tags[0],
             crate::runtime_impl::kind_tag::KindTag::CalcDivLevel
         ));
     }

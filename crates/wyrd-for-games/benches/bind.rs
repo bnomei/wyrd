@@ -9,7 +9,41 @@ use common::{
 };
 use divan::counter::ItemsCount;
 use divan::{black_box, Bencher};
-use wyrd::{BindOpts, Runtime};
+use wyrd::{BindOpts, CompileOpts, CompiledWeave, Runtime};
+
+/// Fresh independent state; compilation is outside the timed region.
+#[divan::bench]
+fn instantiate_small(bencher: Bencher) {
+    let plan = CompiledWeave::compile(small_authored_weave(), CompileOpts::default()).unwrap();
+    bencher.counter(ItemsCount::new(1u64)).bench_local(|| {
+        black_box(plan.instantiate(None).unwrap());
+    });
+}
+
+/// Same deep-chain policy and graph as bind_not_chain_precloned.
+#[divan::bench(args = [16, 64, 128])]
+fn instantiate_not_chain(bencher: Bencher, n: usize) {
+    let plan = CompiledWeave::compile(
+        chain_not_weave(n),
+        CompileOpts {
+            budget: common::deep_budget(),
+            ..CompileOpts::default()
+        },
+    )
+    .unwrap();
+    bencher.counter(ItemsCount::new(1u64)).bench_local(|| {
+        black_box(plan.instantiate(None).unwrap());
+    });
+}
+
+#[divan::bench]
+fn instantiate_preincluded_monostable(bencher: Bencher) {
+    let plan =
+        CompiledWeave::compile(weave_with_monostable_include(), CompileOpts::default()).unwrap();
+    bencher.counter(ItemsCount::new(1u64)).bench_local(|| {
+        black_box(plan.instantiate(None).unwrap());
+    });
+}
 
 /// Clone a small authored weave without validation or binding.
 #[divan::bench]

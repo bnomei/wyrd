@@ -20,7 +20,7 @@ pub(crate) mod recipe;
 pub(crate) mod runtime_state;
 pub(crate) mod scenario;
 
-pub use bind::{BindOpts, Runtime};
+pub use bind::{BindOpts, CompileOpts, CompiledWeave, Runtime};
 pub use error::{
     BindError, BindRestoreError, HandleError, PresetError, RecipeEndpoint, RecipeError,
     RecipeResolveError, RestoreError, ScenarioError,
