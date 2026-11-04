@@ -1143,7 +1143,7 @@ mod sense_dispatch_tests {
     use crate::BindOpts;
 
     #[test]
-    fn sense_output_survives_settle() {
+    fn sense_dispatch_is_a_noop_after_seeding() {
         let mut builder = Weave::builder("sense-dispatch").unwrap();
         builder
             .knot("constant", KnotKind::constant(ONE, SignalDomain::Bool))
@@ -1154,6 +1154,28 @@ mod sense_dispatch_tests {
         runtime.loom();
 
         assert_eq!(runtime.get_port_hot(kid, PortSlot::new(0)), ONE);
+
+        let mut state = LoomState {
+            owner: runtime.owner,
+            sense_values: &runtime.sense_values,
+            port_vals: &mut runtime.port_vals,
+            prev_in: &mut runtime.prev_in,
+            prev_dec: &mut runtime.prev_dec,
+            counter: &mut runtime.counter,
+            flag: &mut runtime.flag,
+            timer_left: &mut runtime.timer_left,
+            on_start_done: &mut runtime.on_start_done,
+            delay_buf: &mut runtime.delay_buf,
+            delay_head: &mut runtime.delay_head,
+            out_signals: &mut runtime.out_signals,
+            out_emits: &mut runtime.out_emits,
+            dropped_emits: &mut runtime.dropped_emits,
+            rng: &mut runtime.rng,
+        };
+        // Settle skips sense dispatch, so exercise its no-op directly after seeding.
+        state.eval_knot(&runtime.plan, kid, KindTag::Sense);
+
+        assert_eq!(state.get_port_hot(kid, PortSlot::new(0)), ONE);
     }
 }
 
