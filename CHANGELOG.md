@@ -4,6 +4,12 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## 0.5.0 - 2026-12-10
+
+- Add `Weave::resolved_port_domains()` for tracers. It resolves Bool, Count and Level from wiring, leaves unwired unconstrained ports untyped, and needs only `alloc`. Bind and settle retain no domain table. The checkpoint format is unchanged.
+- Add `CompiledWeave` to compile once and instantiate independent runtimes sharing the immutable plan.
+- Advance the Bevy world tick after `loom_all`.
+
 ## 0.4.0 - 2026-07-14
 
 Version 0.4.0 is the first crates.io release after 0.2.0 and includes the repository-only 0.3

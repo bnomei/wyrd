@@ -271,7 +271,7 @@ static NEXT_WORLD_OWNER: AtomicUsize = AtomicUsize::new(1);
 
 fn next_world_owner() -> usize {
     NEXT_WORLD_OWNER
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
             owner.checked_add(1)
         })
         .expect("WyrdWorld owner token space exhausted")

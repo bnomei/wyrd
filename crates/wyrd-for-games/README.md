@@ -42,6 +42,8 @@ endpoints. Enable `schema` when tools need `schemars::JsonSchema` for graph and
 recipe manifest types; default and `no_std` builds do not pull in schema
 dependencies.
 
+For a tracer, call `weave.resolved_port_domains()` once before bind. For knot `i` in `weave.knots()` order, `table.ports(i)` returns its domains in catalog slot order. A wired `Delay` carries its input's domain; an unwired `EmitCommand.payload` has no inferred domain.
+
 ## Host loop
 
 ```text
@@ -69,7 +71,7 @@ and bind them on load, not once per frame.
 
 ## Stability and continuation snapshots
 
-Wyrd 0.4 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
+Wyrd 0.5 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
 patch releases preserve the public Rust API unless the changelog calls out a
 required correction.
 

@@ -11,7 +11,7 @@ Wyrd is a Rust library for composing game behavior as validated signal graphs. Y
 `Weave`, bind it once into dense runtime state, sample host inputs, settle the graph, and apply
 its outputs back to your game.
 
-**Status:** Wyrd 0.4 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
+**Status:** Wyrd 0.5 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
 feature matrix, public Rustdoc, and package manifest; the publish workflow creates and cross-checks
 the exact package artifacts. Minor 0.x releases may make breaking public-API
 changes; patch releases preserve the public Rust API unless the changelog calls out a required
@@ -79,7 +79,7 @@ This writes the following dependency entry:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.4.0" }
+wyrd = { package = "wyrd-for-games", version = "0.5.0" }
 ```
 
 To verify a checkout with a small end-to-end test:
@@ -223,8 +223,8 @@ Add both published packages under their library target names:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.4.0" }
-wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.4.0" }
+wyrd = { package = "wyrd-for-games", version = "0.5.0" }
+wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.5.0" }
 ```
 
 Use the adapter through `wyrd_bevy` alongside the engine-neutral `wyrd` API.
@@ -310,7 +310,7 @@ path and the allocator supplied by the host application:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.4.0", default-features = false, features = ["alloc", "signal-i32"] }
+wyrd = { package = "wyrd-for-games", version = "0.5.0", default-features = false, features = ["alloc", "signal-i32"] }
 ```
 
 Bind a Weave when loading a room or scene, resolve its dense sense/path handles

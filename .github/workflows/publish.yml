@@ -25,10 +25,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95
-      - name: Create and verify wyrd-for-games package
-        run: cargo package -p wyrd-for-games --locked
-      - name: Create wyrd-for-games-bevy package
-        run: cargo package -p wyrd-for-games-bevy --locked --no-verify
+      - name: Package and verify both crates before the new core is on crates.io
+        run: cargo package --workspace --locked
       - name: Verify packaged Bevy adapter against packaged core
         run: |
           core_version="$(cargo metadata --no-deps --format-version 1 \
