@@ -374,7 +374,7 @@ pub(crate) fn validate_def_with_external_inputs(
             .map(|i| def.knots[i].id.clone());
         return Err(ValidationError::Cycle { at_knot });
     }
-    validate_domains(def, &index, external)?;
+    infer_domains(&def.knots, &def.threads, &index, external)?;
     Ok(())
 }
 
@@ -542,20 +542,76 @@ fn invalid_signal_parameter(
     }
 }
 
+/// Concrete domains of one validated weave, indexed in [`Weave::knots`] order.
+/// This owned table stays usable after the weave is consumed by bind.
+#[derive(Debug)]
+pub struct ResolvedPortDomains {
+    offsets: Vec<usize>,
+    values: Vec<Option<SignalDomain>>,
+}
+
+impl ResolvedPortDomains {
+    /// Domains in catalog slot order, or `None` for an unknown knot index.
+    /// Each valid port has one entry; an unwired unconstrained port has value `None`.
+    pub fn ports(&self, knot_index: usize) -> Option<&[Option<SignalDomain>]> {
+        let start = *self.offsets.get(knot_index)?;
+        let end = *self.offsets.get(knot_index + 1)?;
+        Some(&self.values[start..end])
+    }
+}
+
+impl Weave {
+    /// Infer concrete port domains from the catalog and this weave's wiring.
+    /// Build the table once when preparing tooling. Bind and settle neither build
+    /// nor retain it. Unlike [`port_domain`], this resolves polymorphic ports.
+    ///
+    /// ```
+    /// use wyrd::{SignalDomain, Weave};
+    /// let weave = Weave::compose("delay", |c| {
+    ///     let count = c.count_input("count")?;
+    ///     c.delay("delayed", 2, &count)?;
+    ///     Ok(())
+    /// })?;
+    /// let domains = weave.resolved_port_domains();
+    /// assert_eq!(domains.ports(1).unwrap(), &[Some(SignalDomain::Count); 2]);
+    /// # Ok::<(), wyrd::ComposeError>(())
+    /// ```
+    pub fn resolved_port_domains(&self) -> ResolvedPortDomains {
+        let index = self
+            .knots()
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.id.as_str(), i))
+            .collect();
+        let (offsets, mut inference) =
+            infer_domains(self.knots(), self.threads(), &index, &BTreeSet::new())
+                .expect("Weave already passed domain validation");
+        let values = (0..inference.nodes.len())
+            .map(|i| {
+                let root = inference.find(i);
+                inference.nodes[root].domain
+            })
+            .collect();
+        ResolvedPortDomains { offsets, values }
+    }
+}
+
 // Union-find domain inference: Variable ports on one knot must unify, and each
 // thread unions its source and sink. Compare knots with rhs_const relax the
 // required rhs port before this pass runs.
-fn validate_domains(
-    def: &WeaveDef,
+fn infer_domains(
+    knots: &[crate::KnotDef],
+    threads: &[crate::ThreadDef],
     index: &BTreeMap<&str, usize>,
     external: &BTreeSet<(String, String)>,
-) -> Result<(), ValidationError> {
+) -> Result<(Vec<usize>, DomainInference), ValidationError> {
     let mut inference = DomainInference::default();
-    let mut nodes: BTreeMap<(usize, PortSlot), usize> = BTreeMap::new();
-    let mut variables: BTreeMap<(usize, u8), (usize, &'static str)> = BTreeMap::new();
-    let mut active = BTreeSet::new();
+    let mut offsets = Vec::with_capacity(knots.len() + 1);
+    let mut variables = Vec::new();
 
-    for (knot_index, knot) in def.knots.iter().enumerate() {
+    for (knot_index, knot) in knots.iter().enumerate() {
+        offsets.push(inference.nodes.len());
+        variables.clear(); // Variable ids are local to one knot's small port table.
         for port in ports_of(&knot.kind) {
             let constraint = require_port_domain(knot, port.slot)?;
             let domain = match constraint {
@@ -563,31 +619,34 @@ fn validate_domains(
                 PortDomain::Variable(_) | PortDomain::Any => None,
             };
             let node = inference.make_set(domain);
-            nodes.insert((knot_index, port.slot), node);
+            debug_assert_eq!(node, offsets[knot_index] + usize::from(port.slot));
 
             if let PortDomain::Variable(variable) = constraint {
-                active.insert(node);
-                if let Some(&(first, first_port)) = variables.get(&(knot_index, variable)) {
+                inference.nodes[node].active = true;
+                if let Some(&(_, first, first_port)) =
+                    variables.iter().find(|&&(id, _, _)| id == variable)
+                {
                     let ports = (first_port, port.name);
                     validate_variable_domains(&mut inference, first, node, knot, ports)?;
                 } else {
-                    variables.insert((knot_index, variable), (node, port.name));
+                    variables.push((variable, node, port.name));
                 }
             }
         }
     }
 
-    for thread in &def.threads {
+    offsets.push(inference.nodes.len());
+    for thread in threads {
         let from_index = index[thread.from.knot.as_str()];
         let to_index = index[thread.to.knot.as_str()];
-        let from_slot = port_slot(&def.knots[from_index].kind, &thread.from.port)
+        let from_slot = port_slot(&knots[from_index].kind, &thread.from.port)
             .expect("ports were checked before domain validation");
-        let to_slot = port_slot(&def.knots[to_index].kind, &thread.to.port)
+        let to_slot = port_slot(&knots[to_index].kind, &thread.to.port)
             .expect("ports were checked before domain validation");
-        let from_node = nodes[&(from_index, from_slot)];
-        let to_node = nodes[&(to_index, to_slot)];
-        active.insert(from_node);
-        active.insert(to_node);
+        let from_node = offsets[from_index] + usize::from(from_slot);
+        let to_node = offsets[to_index] + usize::from(to_slot);
+        inference.nodes[from_node].active = true;
+        inference.nodes[to_node].active = true;
         if let Some((from_domain, to_domain)) = inference.union(from_node, to_node) {
             return Err(ValidationError::SignalDomainMismatch {
                 from_knot: thread.from.knot.clone(),
@@ -603,10 +662,10 @@ fn validate_domains(
     let mut external_nodes = Vec::new();
     for (knot_id, port_name) in external {
         let knot_index = index[knot_id.as_str()];
-        let slot = port_slot(&def.knots[knot_index].kind, port_name)
+        let slot = port_slot(&knots[knot_index].kind, port_name)
             .expect("pattern exports were checked before domain validation");
-        let node = nodes[&(knot_index, slot)];
-        active.insert(node);
+        let node = offsets[knot_index] + usize::from(slot);
+        inference.nodes[node].active = true;
         external_nodes.push(node);
     }
     let deferred: BTreeSet<usize> = external_nodes
@@ -614,17 +673,17 @@ fn validate_domains(
         .map(|node| inference.find(node))
         .collect();
 
-    for (knot_index, knot) in def.knots.iter().enumerate() {
+    for (knot_index, knot) in knots.iter().enumerate() {
         for port in ports_of(&knot.kind) {
-            let node = nodes[&(knot_index, port.slot)];
-            if !active.contains(&node) {
+            let node = offsets[knot_index] + usize::from(port.slot);
+            if !inference.nodes[node].active {
                 continue;
             }
             validate_resolved_domain(&mut inference, node, &deferred, &knot.id, port.name)?;
         }
     }
 
-    Ok(())
+    Ok((offsets, inference))
 }
 
 fn require_port_domain(
@@ -680,6 +739,7 @@ struct DomainNode {
     parent: usize,
     rank: u8,
     domain: Option<SignalDomain>,
+    active: bool,
 }
 
 #[derive(Default)]
@@ -694,6 +754,7 @@ impl DomainInference {
             parent: index,
             rank: 0,
             domain,
+            active: false,
         });
         index
     }

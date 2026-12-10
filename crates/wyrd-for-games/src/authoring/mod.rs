@@ -28,7 +28,9 @@ pub use composer::{
 };
 pub use error::{BuildError, ValidationError};
 pub use pattern::{Pattern, PatternDef, PatternExportDef};
-pub use validate::{validate, validate_report, Budget, BudgetWarning, ValidateReport};
+pub use validate::{
+    validate, validate_report, Budget, BudgetWarning, ResolvedPortDomains, ValidateReport,
+};
 pub use weave::{KnotDef, PortRefDef, ThreadDef, Weave, WeaveDef};
 
 #[cfg(feature = "serde-ron")]

@@ -11,6 +11,20 @@ use divan::counter::ItemsCount;
 use divan::{black_box, Bencher};
 use wyrd::{BindOpts, CompileOpts, CompiledWeave, Runtime};
 
+/// Tooling setup: infer once for a chain of polymorphic delays.
+#[divan::bench(args = [16, 64, 128])]
+fn resolved_delay_domains(bencher: Bencher, n: usize) {
+    let weave = wyrd::Weave::compose("trace", |c| {
+        let mut value = c.count_input("count")?;
+        for i in 0..n {
+            value = c.delay(format!("delay{i}"), 1, &value)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    bencher.bench_local(|| black_box(weave.resolved_port_domains()));
+}
+
 /// Fresh independent state; compilation is outside the timed region.
 #[divan::bench]
 fn instantiate_small(bencher: Bencher) {

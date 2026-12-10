@@ -245,6 +245,46 @@ fn signal_domains_reject_mismatches_and_require_explicit_conversions() {
 }
 
 #[test]
+fn resolved_domains_follow_data_wires_in_authored_knot_and_slot_order() {
+    use SignalDomain::{Bool, Count, Level};
+    for domain in [Bool, Count, Level] {
+        let weave = Weave::try_from(def(
+            vec![
+                knot("select", KnotKind::select()),
+                knot("emit", KnotKind::emit_command("open")),
+                knot("delay", KnotKind::Delay { ticks: 2 }),
+                knot("edge", KnotKind::rising_from_zero()),
+                knot("selector", KnotKind::signal_in(Bool)),
+                knot("value", KnotKind::signal_in(domain)),
+                knot("alarm_delay", KnotKind::Delay { ticks: 1 }),
+            ],
+            vec![
+                thread("delay", "out", "edge", "in"),
+                thread("select", "out", "delay", "in"),
+                thread("edge", "out", "emit", "trigger"),
+                thread("value", "out", "select", "b"),
+                thread("selector", "out", "select", "sel"),
+                thread("value", "out", "select", "a"),
+                thread("selector", "out", "alarm_delay", "in"),
+            ],
+        ))
+        .unwrap();
+        let table = weave.resolved_port_domains();
+        drop(weave);
+        let d = Some(domain);
+        assert_eq!(table.ports(0).unwrap(), &[Some(Bool), d, d, d]);
+        assert_eq!(table.ports(1).unwrap(), &[Some(Bool), Some(Bool), None]);
+        assert_eq!(table.ports(2).unwrap(), &[d, d]);
+        assert_eq!(table.ports(3).unwrap(), &[d, Some(Bool)]);
+        assert_eq!(table.ports(4).unwrap(), &[Some(Bool)]);
+        assert_eq!(table.ports(5).unwrap(), &[d]);
+        assert_eq!(table.ports(6).unwrap(), &[Some(Bool); 2]);
+        assert_eq!(table.ports(7), None);
+        assert_eq!(table.ports(usize::MAX), None);
+    }
+}
+
+#[test]
 fn signal_domain_values_and_numeric_knot_legality_are_validated() {
     assert!(matches!(
         Weave::try_from(def(

@@ -62,7 +62,7 @@ pub mod graph {
     //! Weave authoring, validation, patterns, and serialization codecs.
     //!
     //! Author immutable [`Weave`] graphs with open string ids, validate structure
-    //! and budgets, then hand the weave to [`runtime::Runtime::bind`]. Optional
+    //! and budgets, then hand the weave to [`crate::Runtime::bind`]. Optional
     //! `serde-ron`, `serde-json`, and `schema` features add load/save and JSON
     //! Schema tooling with validate-on-decode.
 
@@ -74,8 +74,8 @@ pub mod graph {
         slot_of, validate, validate_report, Bool, BoolWire, Budget, BudgetWarning, BuildError,
         ComposeError, Composer, Count, CountWire, InputPort, KnotDef, KnotHandle, Level, LevelWire,
         NumericWireDomain, OutputPort, Pattern, PatternDef, PatternExportDef, PatternInstance,
-        PortRefDef, ThreadDef, ThresholdWires, ValidateReport, ValidationError, Weave,
-        WeaveBuilder, WeaveDef, Wire, WireDomain,
+        PortRefDef, ResolvedPortDomains, ThreadDef, ThresholdWires, ValidateReport,
+        ValidationError, Weave, WeaveBuilder, WeaveDef, Wire, WireDomain,
     };
     pub use crate::runtime_impl::{
         EmitCommandManifest, RecipeManifest, SignalInManifest, SignalOutManifest,
@@ -117,8 +117,8 @@ pub use authoring::{
     slot_of, validate, validate_report, Bool, BoolWire, Budget, BudgetWarning, BuildError,
     ComposeError, Composer, Count, CountWire, InputPort, KnotDef, Level, LevelWire,
     NumericWireDomain, OutputPort, Pattern, PatternDef, PatternExportDef, PatternInstance,
-    PortRefDef, ThreadDef, ThresholdWires, ValidateReport, ValidationError, Weave, WeaveBuilder,
-    WeaveDef, Wire, WireDomain,
+    PortRefDef, ResolvedPortDomains, ThreadDef, ThresholdWires, ValidateReport, ValidationError,
+    Weave, WeaveBuilder, WeaveDef, Wire, WireDomain,
 };
 
 /// JSON Schema traits and macros for serializable graph and recipe types.
