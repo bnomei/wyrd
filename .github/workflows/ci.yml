@@ -49,6 +49,8 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Test wyrd-for-games (${{ matrix.signal }})
         run: |
+          # trybuild invokes Cargo offline, including dependencies of its generated workspace.
+          cargo fetch --locked
           cargo test -p wyrd-for-games \
             --no-default-features \
             --features "${{ matrix.features }}"
