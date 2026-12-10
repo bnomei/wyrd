@@ -48,6 +48,18 @@ fn scenario_reports_missing_output_before_a_frame() {
         error,
         ScenarioError::MissingSignal { path, tick: 0 } if path == "lamp"
     ));
+
+    let error = Scenario::<ButtonRecipe>::run(|scenario| {
+        scenario.expect_truthy(|_| {
+            let other =
+                wyrd::Runtime::bind(ButtonRecipe::weave().unwrap(), Default::default()).unwrap();
+            other.required_path("lamp").unwrap()
+        })
+    })
+    .expect_err("an unrelated runtime's path must never match the local lamp");
+    assert!(
+        matches!(error, ScenarioError::MissingSignal { path, tick: 0 } if path == "<invalid path>")
+    );
 }
 
 #[test]

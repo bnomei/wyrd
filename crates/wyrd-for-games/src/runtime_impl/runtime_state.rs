@@ -1252,6 +1252,120 @@ mod tests {
     }
 
     #[test]
+    fn inspect_and_restore_reject_incompatible_or_corrupt_state() {
+        let graph = crate::weave! {
+            id: "snapshot-validation";
+            knots {
+                sense = KnotKind::signal_in(SignalDomain::Bool);
+                timer = KnotKind::timer(crate::TimerMode::PulseHold, 2);
+                ring = KnotKind::Delay { ticks: 3 };
+                passthrough = KnotKind::Delay { ticks: 0 };
+                random = KnotKind::random(true, SignalDomain::Level);
+            }
+            threads {
+                sense.out -> ring.in;
+                sense.out -> passthrough.in;
+                sense.out -> timer.start;
+                sense.out -> random.gate;
+            }
+        }
+        .unwrap();
+        let mut runtime = Runtime::bind(graph, BindOpts::default()).unwrap();
+        runtime.begin_frame(HostTime { tick: 1 });
+        runtime.loom();
+        let valid = runtime.snapshot();
+        let report = runtime.inspect_checkpoint(&valid).unwrap();
+        let slot = |name: &str| usize::from(runtime.plan.name_to_id[name]);
+        let (sense, timer, ring, passthrough) = (
+            slot("sense"),
+            slot("timer"),
+            slot("ring"),
+            slot("passthrough"),
+        );
+        #[cfg(feature = "signal-f32")]
+        let random = slot("random");
+        let mut reject = |state: RuntimeState, expected: RestoreError| {
+            assert_eq!(runtime.inspect_checkpoint(&state).unwrap_err(), expected);
+            assert_eq!(runtime.restore(&state), Err(expected));
+            assert_eq!(runtime.inspect_state(), report);
+        };
+
+        let mut bad = valid.clone();
+        #[cfg(feature = "signal-f32")]
+        let other = NumericPath::I32Q16;
+        #[cfg(feature = "signal-i32")]
+        let other = NumericPath::F32;
+        bad.numeric_path = other;
+        reject(
+            bad,
+            RestoreError::NumericPathMismatch {
+                expected: valid.numeric_path(),
+                found: other,
+            },
+        );
+
+        let mut bad = valid.clone();
+        bad.data.timer_left[timer] = 3;
+        reject(
+            bad,
+            RestoreError::InvalidTimer {
+                knot: timer,
+                remaining: 3,
+                max: 2,
+            },
+        );
+        for (knot, head, len) in [(ring, 3, 3), (passthrough, 1, 0)] {
+            let mut bad = valid.clone();
+            bad.data.delay_head[knot] = head;
+            reject(bad, RestoreError::InvalidDelayHead { knot, head, len });
+        }
+        let mut bad = valid.clone();
+        bad.data.sense_values[sense] = -ONE;
+        reject(
+            bad,
+            RestoreError::InvalidSignal {
+                field: "sense_values",
+                knot: sense,
+                domain: SignalDomain::Bool,
+            },
+        );
+
+        #[cfg(feature = "signal-f32")]
+        {
+            let mut bad = valid.clone();
+            bad.data.counter[random] = f32::NAN.to_bits() as i32;
+            reject(
+                bad,
+                RestoreError::InvalidSignal {
+                    field: "counter.random_sample",
+                    knot: random,
+                    domain: SignalDomain::Level,
+                },
+            );
+
+            // Corrupt one backing buffer at a time so each diagnostic identifies its owner.
+            macro_rules! nonfinite {
+                ($field:ident) => {{
+                    let mut bad = valid.clone();
+                    bad.data.$field[1] = f32::INFINITY;
+                    reject(
+                        bad,
+                        RestoreError::InvalidSignal {
+                            field: stringify!($field),
+                            knot: 1,
+                            domain: SignalDomain::Level,
+                        },
+                    );
+                }};
+            }
+            nonfinite!(port_vals);
+            nonfinite!(prev_in);
+            nonfinite!(prev_dec);
+            nonfinite!(delay_buf);
+        }
+    }
+
+    #[test]
     fn restore_clears_ephemeral_outbox_effects() {
         let source = outbox_runtime();
         let state = source.snapshot();

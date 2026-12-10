@@ -734,8 +734,7 @@ impl Runtime {
         slot: PortSlot,
     ) -> Result<Signal, HandleError> {
         self.ensure_owner(knot.owner, "knot")?;
-        let dense = KnotId::try_from(usize::from(knot.index))
-            .map_err(|_| HandleError::InvalidKnot { knot })?;
+        let dense = KnotId::from_raw(knot.index);
         let Some(resolved) = self.plan.knots.get(usize::from(dense)) else {
             return Err(HandleError::InvalidKnot { knot });
         };
@@ -761,8 +760,7 @@ impl Runtime {
         v: Signal,
     ) -> Result<(), HandleError> {
         self.ensure_owner(knot.owner, "knot")?;
-        let dense = KnotId::try_from(usize::from(knot.index))
-            .map_err(|_| HandleError::InvalidKnot { knot })?;
+        let dense = KnotId::from_raw(knot.index);
         let Some(resolved) = self.plan.knots.get(usize::from(dense)) else {
             return Err(HandleError::InvalidKnot { knot });
         };
@@ -867,10 +865,8 @@ fn topo_order(n: usize, threads: &[(KnotId, PortSlot, KnotId, PortSlot)]) -> Opt
     for &(f, _, t, _) in threads {
         let a = usize::from(f);
         let b = usize::from(t);
-        if a != b {
-            adj[a].push(b);
-            indeg[b] += 1;
-        }
+        adj[a].push(b);
+        indeg[b] += 1;
     }
     let mut q: Vec<usize> = indeg
         .iter()

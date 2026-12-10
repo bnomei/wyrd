@@ -878,6 +878,13 @@ mod tests {
             );
         }
 
+        app.update();
+        assert_eq!(
+            app.world().resource::<ConfirmLog>().0.len(),
+            1,
+            "holding a door open must not confirm the same transition twice"
+        );
+
         app.world_mut()
             .resource_mut::<WyrdWorld>()
             .remove(binding.instance)

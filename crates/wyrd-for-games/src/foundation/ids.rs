@@ -56,6 +56,12 @@ dense_id!(KnotId, u16);
 dense_id!(PortSlot, u8);
 dense_id!(ThreadId, u16);
 
+impl KnotId {
+    pub(crate) const fn from_raw(index: u16) -> Self {
+        Self(index)
+    }
+}
+
 impl PortSlot {
     /// Construct a slot from a catalog-sized `u8`; the raw field remains private.
     pub const fn new(value: u8) -> Self {

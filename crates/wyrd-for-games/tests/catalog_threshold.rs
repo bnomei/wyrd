@@ -98,6 +98,12 @@ fn threshold_hysteresis_band() {
     rt.loom();
     assert!(!is_truthy(signal_out_value(&rt, "gate")));
     assert!(is_truthy(signal_out_value(&rt, "dn")));
+
+    rt.begin_frame(HostTime { tick: 3 });
+    rt.port_writer().set_sense(id, mid).unwrap();
+    rt.loom();
+    assert!(!is_truthy(signal_out_value(&rt, "gate")));
+    assert!(!is_truthy(signal_out_value(&rt, "up")));
 }
 
 #[test]

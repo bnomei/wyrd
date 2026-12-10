@@ -390,6 +390,86 @@ fn fresh_restore_does_not_replay_outbox_and_reports_named_state() {
 }
 
 #[test]
+fn checkpoint_report_keeps_authored_order_and_snapshot_time() {
+    use wyrd::RuntimeStateEntry::*;
+    let graph = wyrd::weave! {
+        id: "state-report";
+        knots {
+            start = KnotKind::OnStart;
+            timer = KnotKind::timer(wyrd::TimerMode::PulseHold, 3);
+            input = KnotKind::signal_in(SignalDomain::Bool);
+            ring = KnotKind::Delay { ticks: 3 };
+            pass = KnotKind::Delay { ticks: 0 };
+            edge = KnotKind::rising_from_zero();
+            random = KnotKind::random(false, SignalDomain::Level);
+            output = KnotKind::signal_out("sample", SignalDomain::Level);
+        }
+        threads {
+            start.out -> timer.start;
+            input.out -> ring.in;
+            input.out -> pass.in;
+            input.out -> edge.in;
+            random.out -> output.in;
+        }
+    }
+    .unwrap();
+    let mut runtime = Runtime::bind(graph, BindOpts::default()).unwrap();
+    tick(&mut runtime, 8, ONE);
+    let sample = runtime.outbox().signals()[0].value;
+    let checkpoint = runtime.snapshot();
+    let saved = runtime.inspect_state();
+    assert_eq!(saved.version, checkpoint.format_version());
+    assert_eq!(saved.fingerprint, checkpoint.fingerprint());
+    assert_eq!(checkpoint.numeric_path(), wyrd::NumericPath::compiled());
+    assert_eq!(saved.numeric_path, checkpoint.numeric_path());
+    assert_eq!(saved.tick, 8);
+    assert_eq!(
+        saved.entries,
+        vec![
+            Edge {
+                knot: "edge".into(),
+                previous: ONE
+            },
+            Sense {
+                knot: "input".into(),
+                value: ONE
+            },
+            Delay {
+                knot: "pass".into(),
+                len: 0,
+                head: 0,
+                values: vec![]
+            },
+            Random {
+                knot: "random".into(),
+                last_sample: sample,
+                stream_is_opaque: true
+            },
+            // The first write is in physical slot zero, but will be the last output.
+            Delay {
+                knot: "ring".into(),
+                len: 3,
+                head: 1,
+                values: vec![ZERO, ZERO, ONE]
+            },
+            OnStart {
+                knot: "start".into(),
+                completed: true
+            },
+            Timer {
+                knot: "timer".into(),
+                remaining: 2
+            },
+        ]
+    );
+    tick(&mut runtime, 9, ZERO);
+    let live = runtime.inspect_state();
+    assert_ne!(live, saved);
+    assert_eq!(runtime.inspect_checkpoint(&checkpoint).unwrap(), saved);
+    assert_eq!(runtime.inspect_state(), live);
+}
+
+#[test]
 fn preset_uses_authored_names_and_is_atomic() {
     let mut builder = Weave::builder("preset").unwrap();
     let flag = builder
@@ -414,10 +494,85 @@ fn preset_uses_authored_names_and_is_atomic() {
         knot: "input".into(),
         value: ONE,
     });
+    assert!(matches!(preset.entries(), [
+        RuntimePresetEntry::Flag { knot: flag, value: true },
+        RuntimePresetEntry::Counter { knot: counter, value: 7 },
+        RuntimePresetEntry::Sense { knot: sense, value }
+    ] if flag == "gate" && counter == "score" && sense == "input" && *value == ONE));
     let runtime = Runtime::bind_with_preset(weave, BindOpts::default(), &preset).unwrap();
     let report = runtime.inspect_state();
     assert!(report.entries.iter().any(|entry| matches!(entry, wyrd::RuntimeStateEntry::Flag { knot, value: true } if knot == "gate")));
     assert!(report.entries.iter().any(|entry| matches!(entry, wyrd::RuntimeStateEntry::Counter { knot, value: 7 } if knot == "score")));
+    assert!(report.entries.iter().any(|entry| matches!(entry, wyrd::RuntimeStateEntry::Sense { knot, value } if knot == "input" && *value == ONE)));
+}
+
+#[test]
+fn preset_rejects_duplicate_missing_wrong_kind_and_invalid_values() {
+    use wyrd::{PresetError, RuntimePresetEntry::*};
+    let graph = weave("bad-presets");
+    let flag = |knot: &str| Flag {
+        knot: knot.into(),
+        value: true,
+    };
+    let counter = |knot: &str| Counter {
+        knot: knot.into(),
+        value: 7,
+    };
+    let sense = |knot: &str, value| Sense {
+        knot: knot.into(),
+        value,
+    };
+    for (entries, expected) in [
+        (
+            vec![sense("input", ONE), sense("input", ZERO)],
+            PresetError::Duplicate {
+                knot: "input".into(),
+            },
+        ),
+        (
+            vec![flag("absent")],
+            PresetError::Missing {
+                knot: "absent".into(),
+            },
+        ),
+        (
+            vec![flag("input")],
+            PresetError::WrongKind {
+                knot: "input".into(),
+                expected: "Flag",
+            },
+        ),
+        (
+            vec![counter("input")],
+            PresetError::WrongKind {
+                knot: "input".into(),
+                expected: "Counter",
+            },
+        ),
+        (
+            vec![sense("counter", ONE)],
+            PresetError::WrongKind {
+                knot: "counter".into(),
+                expected: "SignalIn",
+            },
+        ),
+        (
+            vec![sense("input", -ONE)],
+            PresetError::InvalidSignal {
+                knot: "input".into(),
+                domain: SignalDomain::Bool,
+            },
+        ),
+    ] {
+        let mut preset = RuntimePreset::new();
+        for entry in entries {
+            preset.push(entry);
+        }
+        assert_eq!(
+            Runtime::bind_with_preset(graph.clone(), BindOpts::default(), &preset).err(),
+            Some(expected)
+        );
+    }
 }
 
 #[cfg(feature = "serde-json")]
@@ -428,5 +583,58 @@ fn checkpoint_json_round_trip_restores_fresh_runtime() {
     tick(&mut source, 3, ONE);
     let text = wyrd::runtime_state_to_json(&source.snapshot()).unwrap();
     let state = wyrd::runtime_state_from_json(&text).unwrap();
-    Runtime::bind_restored(graph, BindOpts::default(), &state).unwrap();
+    let restored = Runtime::bind_restored(graph, BindOpts::default(), &state).unwrap();
+    assert_eq!(restored.inspect_state(), source.inspect_state());
+}
+
+#[cfg(feature = "serde-ron")]
+#[test]
+fn checkpoint_ron_round_trip_continues_with_pending_delay() {
+    let graph = weave("ron-checkpoint");
+    let mut source = Runtime::bind(graph.clone(), BindOpts::default()).unwrap();
+    tick(&mut source, 3, ONE);
+    let text = wyrd::runtime_state_to_ron(&source.snapshot()).unwrap();
+    let state = wyrd::runtime_state_from_ron(&text).unwrap();
+    let mut restored = Runtime::bind_restored(graph, BindOpts::default(), &state).unwrap();
+    assert_eq!(restored.inspect_state(), source.inspect_state());
+    for t in 4..=6 {
+        tick(&mut restored, t, ZERO);
+        tick(&mut source, t, ZERO);
+        assert_eq!(outbox_values(&restored), outbox_values(&source));
+    }
+}
+
+#[cfg(feature = "serde-json")]
+#[test]
+fn checkpoint_json_diagnostics_identify_the_failed_operation() {
+    use wyrd::RuntimeStateJsonCodecError;
+    let error = wyrd::runtime_state_from_json("{}").unwrap_err();
+    assert!(matches!(error, RuntimeStateJsonCodecError::Parse(_)));
+    assert!(error
+        .to_string()
+        .starts_with("runtime checkpoint JSON parse error: missing field"));
+    let error = RuntimeStateJsonCodecError::Serialize(serde::ser::Error::custom("bad value"));
+    assert_eq!(
+        error.to_string(),
+        "runtime checkpoint JSON serialization error: bad value"
+    );
+}
+
+#[cfg(feature = "serde-ron")]
+#[test]
+fn checkpoint_ron_diagnostics_identify_the_failed_operation() {
+    use wyrd::RuntimeStateRonCodecError;
+    let error = wyrd::runtime_state_from_ron("()").unwrap_err();
+    let RuntimeStateRonCodecError::Parse(source) = &error else {
+        panic!("expected a parse error")
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("runtime checkpoint RON parse error: {source}")
+    );
+    let error = RuntimeStateRonCodecError::Serialize(serde::ser::Error::custom("bad value"));
+    assert_eq!(
+        error.to_string(),
+        "runtime checkpoint RON serialization error: bad value"
+    );
 }

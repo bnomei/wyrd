@@ -631,12 +631,13 @@ impl LoomState<'_> {
             }
             KindTag::SignalOut => {
                 let v = self.get_port_hot(kid, PortSlot::new(0));
-                if let Some(path) = plan.knots[ki].path {
-                    self.out_signals.push(SignalOutSample {
-                        path: HostPathId::new(self.owner, path),
-                        value: v,
-                    });
-                }
+                let path = plan.knots[ki]
+                    .path
+                    .expect("bind interns every SignalOut path");
+                self.out_signals.push(SignalOutSample {
+                    path: HostPathId::new(self.owner, path),
+                    value: v,
+                });
             }
             KindTag::EmitCommand { enable_wired } => {
                 let trig = self.get_port_hot(kid, PortSlot::new(0));
@@ -649,15 +650,16 @@ impl LoomState<'_> {
                 let payload = self.get_port_hot(kid, PortSlot::new(2));
                 let prev = self.prev_in[ki];
                 if !is_truthy(prev) && is_truthy(trig) && is_truthy(enable) {
-                    if let Some(cmd) = plan.knots[ki].cmd {
-                        push_emit(
-                            self.out_emits,
-                            self.dropped_emits,
-                            plan.max_emits_per_tick,
-                            CmdId::new(self.owner, cmd),
-                            payload,
-                        );
-                    }
+                    let cmd = plan.knots[ki]
+                        .cmd
+                        .expect("bind interns every EmitCommand name");
+                    push_emit(
+                        self.out_emits,
+                        self.dropped_emits,
+                        plan.max_emits_per_tick,
+                        CmdId::new(self.owner, cmd),
+                        payload,
+                    );
                 }
                 self.prev_in[ki] = trig;
             }

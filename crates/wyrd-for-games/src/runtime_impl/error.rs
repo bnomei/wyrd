@@ -614,6 +614,27 @@ mod tests {
                 expected: 1,
                 found: 2,
             },
+            RestoreError::NumericPathMismatch {
+                expected: NumericPath::F32,
+                found: NumericPath::I32Q16,
+            },
+            RestoreError::InvalidPhase { found: 17 },
+            RestoreError::InvalidSignal {
+                field: "sense",
+                knot: 3,
+                domain: SignalDomain::Count,
+            },
+            RestoreError::InvalidTimer {
+                knot: 4,
+                remaining: 9,
+                max: 8,
+            },
+            RestoreError::InvalidDelayHead {
+                knot: 5,
+                head: 7,
+                len: 6,
+            },
+            RestoreError::InvalidRng,
             RestoreError::ShapeMismatch {
                 field: "counter",
                 expected: 3,
@@ -631,6 +652,12 @@ mod tests {
             [
                 "runtime snapshot format version 0 is unsupported (expected 1)",
                 "runtime snapshot fingerprint 0000000000000002 does not match 0000000000000001",
+                "runtime checkpoint numeric path I32Q16 does not match F32",
+                "runtime checkpoint phase 17 is invalid",
+                "runtime checkpoint field 'sense' has an invalid Count signal at knot 3",
+                "runtime checkpoint timer at knot 4 has 9 ticks remaining, maximum is 8",
+                "runtime checkpoint delay at knot 5 has head 7, length is 6",
+                "runtime checkpoint has an invalid zero RNG state",
                 "runtime snapshot field 'counter' has length 4, expected 3",
                 "runtime snapshot field 'out_emits.command_index' has invalid index 5 for length 6",
             ]
@@ -808,5 +835,56 @@ mod tests {
         assert!(scenario_errors[2..]
             .iter()
             .all(|error| Error::source(error).is_none()));
+    }
+
+    #[test]
+    fn bind_restore_and_preset_errors_identify_the_operation_and_cause() {
+        let bind = Box::new(BindError::InvalidTopology {
+            weave_id: String::from("cycle"),
+        });
+        assert_eq!(
+            BindRestoreError::Bind(bind.clone()).to_string(),
+            "cannot bind restored runtime: cannot bind weave 'cycle': invalid topology"
+        );
+        assert_eq!(
+            BindRestoreError::Restore(RestoreError::InvalidPhase { found: 2 }).to_string(),
+            "cannot restore runtime checkpoint: runtime checkpoint phase 2 is invalid"
+        );
+
+        let cases = [
+            (
+                PresetError::Bind(bind),
+                "cannot bind preset runtime: cannot bind weave 'cycle': invalid topology",
+            ),
+            (
+                PresetError::Duplicate {
+                    knot: "door".into(),
+                },
+                "runtime preset names 'door' more than once",
+            ),
+            (
+                PresetError::Missing {
+                    knot: "timer".into(),
+                },
+                "runtime preset knot 'timer' is missing",
+            ),
+            (
+                PresetError::WrongKind {
+                    knot: "score".into(),
+                    expected: "Counter",
+                },
+                "runtime preset knot 'score' is not a Counter",
+            ),
+            (
+                PresetError::InvalidSignal {
+                    knot: "strength".into(),
+                    domain: SignalDomain::Level,
+                },
+                "runtime preset signal 'strength' is invalid for Level",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+        }
     }
 }
