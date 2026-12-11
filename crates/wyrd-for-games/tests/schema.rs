@@ -7,44 +7,41 @@ use wyrd::{schema_for, PatternDef, RecipeManifest, WeaveDef};
 #[test]
 fn recipe_manifest_schema_describes_stable_endpoint_contracts() {
     let schema = schema_for!(RecipeManifest);
-    let object = schema
-        .schema
-        .object
-        .as_ref()
-        .expect("manifest schema must describe an object");
-
-    assert!(object.properties.contains_key("weave_id"));
-    assert!(object.properties.contains_key("numeric"));
-    assert!(object.properties.contains_key("signal_inputs"));
-    assert!(object.properties.contains_key("signal_outputs"));
-    assert!(object.properties.contains_key("emit_commands"));
-    assert!(schema.definitions.contains_key("SignalInManifest"));
-    assert!(schema.definitions.contains_key("SignalOutManifest"));
-    assert!(schema.definitions.contains_key("EmitCommandManifest"));
+    let doc = schema.as_value();
+    assert_eq!(
+        doc["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    let properties = &doc["properties"];
+    assert!(properties.get("weave_id").is_some());
+    assert!(properties.get("numeric").is_some());
+    for (field, definition) in [
+        ("signal_inputs", "SignalInManifest"),
+        ("signal_outputs", "SignalOutManifest"),
+        ("emit_commands", "EmitCommandManifest"),
+    ] {
+        assert_eq!(
+            properties[field]["items"]["$ref"],
+            format!("#/$defs/{definition}")
+        );
+        assert!(doc["$defs"][definition].is_object());
+    }
 }
 
 #[test]
 fn authoring_definition_schemas_expose_graph_and_pattern_shape() {
     let weave = schema_for!(WeaveDef);
-    let weave_object = weave
-        .schema
-        .object
-        .as_ref()
-        .expect("weave schema must describe an object");
-    assert!(weave_object.properties.contains_key("id"));
-    assert!(weave_object.properties.contains_key("knots"));
-    assert!(weave_object.properties.contains_key("threads"));
-    assert!(weave.definitions.contains_key("KnotDef"));
-    assert!(weave.definitions.contains_key("ThreadDef"));
+    let weave = weave.as_value();
+    for field in ["id", "knots", "threads"] {
+        assert!(weave["properties"].get(field).is_some());
+    }
+    assert!(weave["$defs"]["KnotDef"].is_object());
+    assert!(weave["$defs"]["ThreadDef"].is_object());
 
     let pattern = schema_for!(PatternDef);
-    let pattern_object = pattern
-        .schema
-        .object
-        .as_ref()
-        .expect("pattern schema must describe an object");
-    assert!(pattern_object.properties.contains_key("inner"));
-    assert!(pattern_object.properties.contains_key("inputs"));
-    assert!(pattern_object.properties.contains_key("outputs"));
-    assert!(pattern.definitions.contains_key("PatternExportDef"));
+    let pattern = pattern.as_value();
+    for field in ["inner", "inputs", "outputs"] {
+        assert!(pattern["properties"].get(field).is_some());
+    }
+    assert!(pattern["$defs"]["PatternExportDef"].is_object());
 }

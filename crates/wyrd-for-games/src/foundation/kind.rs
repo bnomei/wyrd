@@ -10,8 +10,6 @@ use crate::foundation::signal::Signal;
 use schemars::JsonSchema;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "schema")]
-use std::{borrow::ToOwned, boxed::Box, vec};
 
 /// Which numeric wire path this weave was authored for.
 ///

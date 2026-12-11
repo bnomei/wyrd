@@ -4,8 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-rust-version = "1.95"
+rust-version = "1.97.1"
 description = "Thin Bevy adapter for Wyrd Weaves (sample → loom → apply). signal-f32 only."
 readme = "README.md"
 documentation = "https://docs.rs/wyrd-for-games-bevy"
@@ -26,9 +25,9 @@ bevy_log = ["bevy/bevy_log"]
 
 [dependencies]
 # Match engine-neutral hosts: pin Bevy, no default renderer stack.
-bevy = { version = "0.19", default-features = false }
+bevy = { version = "0.20.1", default-features = false }
 # Bevy path is float-native — dual-check i32 on the engine CI, not here.
-wyrd = { package = "wyrd-for-games", path = "../wyrd-for-games", version = "0.5.0", default-features = false, features = ["std", "signal-f32"] }
+wyrd = { package = "wyrd-for-games", path = "../wyrd-for-games", version = "0.6.0", default-features = false, features = ["std", "signal-f32"] }
 
 [dev-dependencies]
 divan = "0.1"

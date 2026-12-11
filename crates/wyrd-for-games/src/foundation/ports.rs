@@ -41,6 +41,11 @@ pub enum PortDomain {
 }
 
 const fn pin(slot: u8, name: &'static str, required: bool) -> PortInfo {
+    // Structural validation uses one u8 of wired input slots per knot.
+    assert!(
+        slot < 8,
+        "widen the wired-input mask before adding this input"
+    );
     PortInfo {
         slot: PortSlot::new(slot),
         dir: PortDir::In,
@@ -163,7 +168,7 @@ pub fn ports_of(kind: &KnotKind) -> &'static [PortInfo] {
 
 /// Domain constraint for a structural port, or `None` when `slot` is invalid.
 pub fn port_domain(kind: &KnotKind, slot: PortSlot) -> Option<PortDomain> {
-    if !ports_of(kind).iter().any(|port| port.slot == slot) {
+    if usize::from(slot) >= ports_of(kind).len() {
         return None;
     }
 

@@ -4,6 +4,29 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## 0.6.0 - 2026-12-11
+
+The Bevy adapter targets Bevy 0.20 (starting at 0.20.1) and requires Rust 1.97.1 or later. Games staying on Bevy 0.19 should use Wyrd 0.5. The engine-neutral crate still supports Rust 1.75.
+
+The optional `schema` feature now re-exports Schemars 1.x's `JsonSchema` and `schema_for!`. The macro returns `schemars::Schema` instead of `RootSchema`. Tools reading generated schemas should use JSON Schema draft 2020-12 and follow `#/$defs/…` references instead of `#/definitions/…`. Existing serialized graphs and checkpoints do not need conversion.
+
+Graph binding reuses the validation walk and resolved endpoints. Frame evaluation spends less time gathering inputs and advancing delay rings. The checkpoint wire format and evaluation order are unchanged.
+
+Selected benchmarks against the `v0.5.0` tag (time per operation; speedup is old time divided by new time):
+
+| Workload | Signal mode | 0.5.0 | 0.6.0 | Speedup |
+|---|---|---:|---:|---:|
+| Restore a decoded checkpoint with a 128 KiB delay ring into an existing runtime | f32 | 13.90 µs | 4.21 µs | 3.30× |
+| Bind a pre-cloned 128-stage Not chain | f32 | 54.99 µs | 24.60 µs | 2.24× |
+| Bind the same chain | Q16 | 54.12 µs | 24.81 µs | 2.18× |
+| Evaluate 32 parallel three-tick delay rings | Q16 | 191.35 ns | 95.98 ns | 1.99× |
+| Sample inputs, evaluate the mixed shrine, and apply its outputs | f32 | 62.05 ns | 48.66 ns | 1.28× |
+| Sample, evaluate, and apply the same shrine | Q16 | 64.41 ns | 46.36 ns | 1.39× |
+
+These are medians of eight matched Divan run medians per version on an x86-64 Intel Xeon, using Rust 1.95.0, release LTO, and alternating run order on two pinned physical cores. All eight pairs improved in each row. The `bind` and `runtime_foundation` benches isolate these operations: the restore row excludes text decoding and the frame rows exclude rendering. They measure neither whole-game nor Playdate performance.
+
+To rerun the workloads, use `cargo bench --locked -p wyrd-for-games --bench bind -- bind_not_chain_precloned` and `cargo bench --locked -p wyrd-for-games --bench runtime_foundation -- state_restore_delay delay_parallel_rings_32 shrine_chamber_sample_loom_apply`. Both default to f32; for Q16 add `--no-default-features --features std,signal-i32` before `--`. For the `v0.5.0` restore comparison, copy the new `state_restore_delay` benchmark into that checkout's `runtime_foundation.rs`; the other workloads already exist there.
+
 ## 0.5.0 - 2026-12-10
 
 - Add `Weave::resolved_port_domains()` for tracers. It resolves Bool, Count and Level from wiring, leaves unwired unconstrained ports untyped, and needs only `alloc`. Bind and settle retain no domain table. The checkpoint format is unchanged.

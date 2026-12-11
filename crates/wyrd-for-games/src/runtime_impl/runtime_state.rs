@@ -10,7 +10,6 @@ use crate::foundation::{KnotId, NumericPath, PortSlot, Seed};
 use crate::runtime_impl::bind::{ResolvedKnot, Runtime};
 use crate::runtime_impl::error::{BindRestoreError, RestoreError};
 use std::boxed::Box;
-use std::collections::BTreeSet;
 use std::string::String;
 use std::vec::Vec;
 
@@ -114,6 +113,19 @@ struct RuntimeStateData {
     tick: u64,
     phase: u8,
     rng: u64,
+}
+
+/// Only the mutable state exposed by a named inspection report.
+struct ReportData<'a> {
+    sense_values: &'a [Signal],
+    prev_in: &'a [Signal],
+    counter: &'a [i32],
+    flag: &'a [bool],
+    timer_left: &'a [u16],
+    on_start_done: &'a [bool],
+    delay_buf: &'a [Signal],
+    delay_head: &'a [u16],
+    tick: u64,
 }
 
 impl RuntimeState {
@@ -269,20 +281,20 @@ pub struct RuntimeStateReport {
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeStateWire {
+struct RuntimeStateWire<Words = Vec<u32>, Counts = Vec<i32>, Flags = Vec<bool>, Ticks = Vec<u16>> {
     version: u32,
     numeric_path: NumericPath,
     fingerprint: u64,
-    sense_values: Vec<u32>,
-    port_vals: Vec<u32>,
-    prev_in: Vec<u32>,
-    prev_dec: Vec<u32>,
-    counter: Vec<i32>,
-    flag: Vec<bool>,
-    timer_left: Vec<u16>,
-    on_start_done: Vec<bool>,
-    delay_buf: Vec<u32>,
-    delay_head: Vec<u16>,
+    sense_values: Words,
+    port_vals: Words,
+    prev_in: Words,
+    prev_dec: Words,
+    counter: Counts,
+    flag: Flags,
+    timer_left: Ticks,
+    on_start_done: Flags,
+    delay_buf: Words,
+    delay_head: Ticks,
     tick: u64,
     phase: u8,
     rng: u64,
@@ -313,6 +325,16 @@ fn signal_from_wire(value: u32) -> Signal {
 }
 
 #[cfg(feature = "serde")]
+struct SignalWords<'a>(&'a [Signal]);
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for SignalWords<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().copied().map(signal_to_wire))
+    }
+}
+
+#[cfg(feature = "serde")]
 impl serde::Serialize for RuntimeState {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -322,46 +344,16 @@ impl serde::Serialize for RuntimeState {
             version: self.version,
             numeric_path: self.numeric_path,
             fingerprint: self.fingerprint,
-            sense_values: self
-                .data
-                .sense_values
-                .iter()
-                .copied()
-                .map(signal_to_wire)
-                .collect(),
-            port_vals: self
-                .data
-                .port_vals
-                .iter()
-                .copied()
-                .map(signal_to_wire)
-                .collect(),
-            prev_in: self
-                .data
-                .prev_in
-                .iter()
-                .copied()
-                .map(signal_to_wire)
-                .collect(),
-            prev_dec: self
-                .data
-                .prev_dec
-                .iter()
-                .copied()
-                .map(signal_to_wire)
-                .collect(),
-            counter: self.data.counter.clone(),
-            flag: self.data.flag.clone(),
-            timer_left: self.data.timer_left.clone(),
-            on_start_done: self.data.on_start_done.clone(),
-            delay_buf: self
-                .data
-                .delay_buf
-                .iter()
-                .copied()
-                .map(signal_to_wire)
-                .collect(),
-            delay_head: self.data.delay_head.clone(),
+            sense_values: SignalWords(&self.data.sense_values),
+            port_vals: SignalWords(&self.data.port_vals),
+            prev_in: SignalWords(&self.data.prev_in),
+            prev_dec: SignalWords(&self.data.prev_dec),
+            counter: &self.data.counter,
+            flag: &self.data.flag,
+            timer_left: &self.data.timer_left,
+            on_start_done: &self.data.on_start_done,
+            delay_buf: SignalWords(&self.data.delay_buf),
+            delay_head: &self.data.delay_head,
             tick: self.data.tick,
             phase: self.data.phase,
             rng: self.data.rng,
@@ -376,7 +368,7 @@ impl<'de> serde::Deserialize<'de> for RuntimeState {
     where
         D: serde::Deserializer<'de>,
     {
-        let wire = RuntimeStateWire::deserialize(deserializer)?;
+        let wire: RuntimeStateWire = RuntimeStateWire::deserialize(deserializer)?;
         Ok(Self {
             version: wire.version,
             numeric_path: wire.numeric_path,
@@ -414,50 +406,63 @@ impl Runtime {
         use crate::runtime_impl::error::PresetError;
         let mut runtime =
             Self::bind(weave, opts).map_err(|error| PresetError::Bind(Box::new(error)))?;
-        let mut names = BTreeSet::new();
+        // This fresh runtime is never published if a later entry fails.
+        let mut seen = (preset.entries.len() > 1)
+            .then(|| alloc::vec![0u8; runtime.plan.knots.len().div_ceil(8)]);
         for entry in &preset.entries {
             let name = match entry {
                 RuntimePresetEntry::Flag { knot, .. }
                 | RuntimePresetEntry::Counter { knot, .. }
                 | RuntimePresetEntry::Sense { knot, .. } => knot,
             };
-            if !names.insert(name) {
-                return Err(PresetError::Duplicate { knot: name.clone() });
-            }
             let Some(id) = runtime.plan.name_to_id.get(name).copied() else {
                 return Err(PresetError::Missing { knot: name.clone() });
             };
-            match entry {
-                RuntimePresetEntry::Flag { .. }
-                    if matches!(
-                        runtime.plan.knots[usize::from(id)].kind,
-                        crate::foundation::KnotKind::Flag { .. }
-                    ) => {}
-                RuntimePresetEntry::Counter { .. }
-                    if matches!(
-                        runtime.plan.knots[usize::from(id)].kind,
-                        crate::foundation::KnotKind::Counter
-                    ) => {}
-                RuntimePresetEntry::Sense { value, .. } => {
-                    match runtime.plan.knots[usize::from(id)].kind {
-                        crate::foundation::KnotKind::SignalIn { domain }
-                            if crate::runtime_impl::outbox::domain_value_is_valid(
-                                domain, *value,
-                            ) => {}
-                        crate::foundation::KnotKind::SignalIn { domain } => {
-                            return Err(PresetError::InvalidSignal {
-                                knot: name.clone(),
-                                domain,
-                            })
-                        }
-                        _ => {
-                            return Err(PresetError::WrongKind {
-                                knot: name.clone(),
-                                expected: "SignalIn",
-                            })
-                        }
-                    }
+            let index = usize::from(id);
+            if let Some(seen) = &mut seen {
+                let byte = &mut seen[index / 8];
+                let bit = 1u8 << (index % 8);
+                if *byte & bit != 0 {
+                    return Err(PresetError::Duplicate { knot: name.clone() });
                 }
+                *byte |= bit;
+            }
+            match entry {
+                RuntimePresetEntry::Flag { value, .. }
+                    if matches!(
+                        runtime.plan.knots[index].kind,
+                        crate::foundation::KnotKind::Flag { .. }
+                    ) =>
+                {
+                    runtime.flag[index] = *value
+                }
+                RuntimePresetEntry::Counter { value, .. }
+                    if matches!(
+                        runtime.plan.knots[index].kind,
+                        crate::foundation::KnotKind::Counter
+                    ) =>
+                {
+                    runtime.counter[index] = *value
+                }
+                RuntimePresetEntry::Sense { value, .. } => match runtime.plan.knots[index].kind {
+                    crate::foundation::KnotKind::SignalIn { domain }
+                        if crate::runtime_impl::outbox::domain_value_is_valid(domain, *value) =>
+                    {
+                        runtime.sense_values[index] = *value
+                    }
+                    crate::foundation::KnotKind::SignalIn { domain } => {
+                        return Err(PresetError::InvalidSignal {
+                            knot: name.clone(),
+                            domain,
+                        })
+                    }
+                    _ => {
+                        return Err(PresetError::WrongKind {
+                            knot: name.clone(),
+                            expected: "SignalIn",
+                        })
+                    }
+                },
                 RuntimePresetEntry::Flag { .. } => {
                     return Err(PresetError::WrongKind {
                         knot: name.clone(),
@@ -472,20 +477,6 @@ impl Runtime {
                 }
             }
         }
-        for entry in &preset.entries {
-            let name = match entry {
-                RuntimePresetEntry::Flag { knot, .. }
-                | RuntimePresetEntry::Counter { knot, .. }
-                | RuntimePresetEntry::Sense { knot, .. } => knot,
-            };
-            let id = runtime.plan.name_to_id[name];
-            let index = usize::from(id);
-            match entry {
-                RuntimePresetEntry::Flag { value, .. } => runtime.flag[index] = *value,
-                RuntimePresetEntry::Counter { value, .. } => runtime.counter[index] = *value,
-                RuntimePresetEntry::Sense { value, .. } => runtime.sense_values[index] = *value,
-            }
-        }
         Ok(runtime)
     }
 
@@ -495,20 +486,16 @@ impl Runtime {
             Self::state_format_version(),
             NumericPath::compiled(),
             self.runtime_fingerprint(),
-            &RuntimeStateData {
-                sense_values: self.sense_values.clone(),
-                port_vals: self.port_vals.clone(),
-                prev_in: self.prev_in.clone(),
-                prev_dec: self.prev_dec.clone(),
-                counter: self.counter.clone(),
-                flag: self.flag.clone(),
-                timer_left: self.timer_left.clone(),
-                on_start_done: self.on_start_done.clone(),
-                delay_buf: self.delay_buf.clone(),
-                delay_head: self.delay_head.clone(),
+            ReportData {
+                sense_values: &self.sense_values,
+                prev_in: &self.prev_in,
+                counter: &self.counter,
+                flag: &self.flag,
+                timer_left: &self.timer_left,
+                on_start_done: &self.on_start_done,
+                delay_buf: &self.delay_buf,
+                delay_head: &self.delay_head,
                 tick: self.tick,
-                phase: self.phase,
-                rng: self.rng,
             },
         )
     }
@@ -519,11 +506,22 @@ impl Runtime {
         state: &RuntimeState,
     ) -> Result<RuntimeStateReport, RestoreError> {
         self.validate_checkpoint(state)?;
+        let data = &state.data;
         Ok(self.inspect_data(
             state.version,
             state.numeric_path,
             state.fingerprint,
-            &state.data,
+            ReportData {
+                sense_values: &data.sense_values,
+                prev_in: &data.prev_in,
+                counter: &data.counter,
+                flag: &data.flag,
+                timer_left: &data.timer_left,
+                on_start_done: &data.on_start_done,
+                delay_buf: &data.delay_buf,
+                delay_head: &data.delay_head,
+                tick: data.tick,
+            },
         ))
     }
     /// Bind a completely fresh runtime and atomically restore a checkpoint.
@@ -579,28 +577,26 @@ impl Runtime {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn snapshot(&self) -> RuntimeState {
-        let mut state = RuntimeState {
+        RuntimeState {
             version: RUNTIME_STATE_FORMAT_VERSION,
             numeric_path: NumericPath::compiled(),
             fingerprint: self.runtime_fingerprint(),
             data: RuntimeStateData {
-                sense_values: Vec::new(),
-                port_vals: Vec::new(),
-                prev_in: Vec::new(),
-                prev_dec: Vec::new(),
-                counter: Vec::new(),
-                flag: Vec::new(),
-                timer_left: Vec::new(),
-                on_start_done: Vec::new(),
-                delay_buf: Vec::new(),
-                delay_head: Vec::new(),
-                tick: 0,
-                phase: 0,
-                rng: 0,
+                sense_values: self.sense_values.clone(),
+                port_vals: self.port_vals.clone(),
+                prev_in: self.prev_in.clone(),
+                prev_dec: self.prev_dec.clone(),
+                counter: self.counter.clone(),
+                flag: self.flag.clone(),
+                timer_left: self.timer_left.clone(),
+                on_start_done: self.on_start_done.clone(),
+                delay_buf: self.delay_buf.clone(),
+                delay_head: self.delay_head.clone(),
+                tick: self.tick,
+                phase: self.phase,
+                rng: self.rng,
             },
-        };
-        self.snapshot_into(&mut state);
-        state
+        }
     }
 
     /// Refresh an existing snapshot while reusing its owned buffer capacity.
@@ -638,16 +634,17 @@ impl Runtime {
     /// fingerprint, buffer shape, or saved outbox handles are incompatible.
     pub fn restore(&mut self, state: &RuntimeState) -> Result<(), RestoreError> {
         self.validate_checkpoint(state)?;
-        self.sense_values.clone_from(&state.data.sense_values);
-        self.port_vals.clone_from(&state.data.port_vals);
-        self.prev_in.clone_from(&state.data.prev_in);
-        self.prev_dec.clone_from(&state.data.prev_dec);
-        self.counter.clone_from(&state.data.counter);
-        self.flag.clone_from(&state.data.flag);
-        self.timer_left.clone_from(&state.data.timer_left);
-        self.on_start_done.clone_from(&state.data.on_start_done);
-        self.delay_buf.clone_from(&state.data.delay_buf);
-        self.delay_head.clone_from(&state.data.delay_head);
+        self.sense_values.copy_from_slice(&state.data.sense_values);
+        self.port_vals.copy_from_slice(&state.data.port_vals);
+        self.prev_in.copy_from_slice(&state.data.prev_in);
+        self.prev_dec.copy_from_slice(&state.data.prev_dec);
+        self.counter.copy_from_slice(&state.data.counter);
+        self.flag.copy_from_slice(&state.data.flag);
+        self.timer_left.copy_from_slice(&state.data.timer_left);
+        self.on_start_done
+            .copy_from_slice(&state.data.on_start_done);
+        self.delay_buf.copy_from_slice(&state.data.delay_buf);
+        self.delay_head.copy_from_slice(&state.data.delay_head);
         // Effects are deliberately ephemeral. A disk load starts with an
         // empty outbox so a host never applies a prior frame twice.
         self.out_signals.clear();
@@ -687,23 +684,19 @@ impl Runtime {
 
         self.validate_snapshot_shapes(&state.data)?;
 
+        #[cfg(feature = "signal-f32")]
         for (field, values) in [
             ("port_vals", &state.data.port_vals),
             ("prev_in", &state.data.prev_in),
             ("prev_dec", &state.data.prev_dec),
             ("delay_buf", &state.data.delay_buf),
         ] {
-            for (knot, value) in values.iter().enumerate() {
-                #[cfg(feature = "signal-f32")]
-                if !value.is_finite() {
-                    return Err(RestoreError::InvalidSignal {
-                        field,
-                        knot,
-                        domain: crate::foundation::SignalDomain::Level,
-                    });
-                }
-                #[cfg(feature = "signal-i32")]
-                let _ = (field, knot, value);
+            if let Some(knot) = first_nonfinite(values) {
+                return Err(RestoreError::InvalidSignal {
+                    field,
+                    knot,
+                    domain: crate::foundation::SignalDomain::Level,
+                });
             }
         }
 
@@ -804,7 +797,7 @@ impl Runtime {
         version: u32,
         numeric_path: NumericPath,
         fingerprint: u64,
-        data: &RuntimeStateData,
+        data: ReportData<'_>,
     ) -> RuntimeStateReport {
         let mut entries = Vec::new();
         for (name, id) in &self.plan.name_to_id {
@@ -830,16 +823,23 @@ impl Runtime {
                         remaining: data.timer_left[i],
                     })
                 }
-                crate::foundation::KnotKind::Delay { ticks } => {
-                    let offset = usize::from(self.plan.delay_off[i]);
+                crate::foundation::KnotKind::Delay { .. } => {
+                    let crate::runtime_impl::kind_tag::KindTag::Delay { ticks, offset } =
+                        self.plan.kind_tags[i]
+                    else {
+                        unreachable!("Delay knots compile to Delay tags");
+                    };
+                    let offset = usize::from(offset);
                     let len = usize::from(ticks);
                     let head = usize::from(data.delay_head[i]);
                     let values = if len == 0 {
                         Vec::new()
                     } else {
-                        (0..len)
-                            .map(|n| data.delay_buf[offset + ((head + n) % len)])
-                            .collect()
+                        let (before, after) = data.delay_buf[offset..offset + len].split_at(head);
+                        let mut values = Vec::with_capacity(len);
+                        values.extend_from_slice(after);
+                        values.extend_from_slice(before);
+                        values
                     };
                     entries.push(RuntimeStateEntry::Delay {
                         knot: name.clone(),
@@ -895,7 +895,7 @@ pub(crate) fn runtime_fingerprint_for(
     hash.bytes(b"wyrd-runtime-state-v1");
     hash.usize(knots.len());
     for knot in knots {
-        fingerprint_knot(&mut hash, &knot.kind);
+        fingerprint_knot(&mut hash, knot, path_names, cmd_names);
     }
     hash.usize(threads.len());
     for &(from, from_slot, to, to_slot) in threads {
@@ -921,6 +921,26 @@ pub(crate) fn runtime_fingerprint_for(
     hash.u16(max_emits_per_tick);
     hash.u64(seed_mix);
     hash.finish()
+}
+
+#[cfg(feature = "signal-f32")]
+fn first_nonfinite(values: &[f32]) -> Option<usize> {
+    const WORDS: usize = 32;
+    let chunks = values.chunks_exact(WORDS);
+    let tail = chunks.remainder();
+    for (index, chunk) in chunks.enumerate() {
+        // No per-word early exit in full valid chunks. Search in order only
+        // when the reduction fails, so the diagnostic keeps its exact index.
+        if !chunk.iter().fold(true, |ok, value| ok & value.is_finite()) {
+            return chunk
+                .iter()
+                .position(|value| !value.is_finite())
+                .map(|word| index * WORDS + word);
+        }
+    }
+    tail.iter()
+        .position(|value| !value.is_finite())
+        .map(|word| values.len() - tail.len() + word)
 }
 
 fn check_len(field: &'static str, expected: usize, found: usize) -> Result<(), RestoreError> {
@@ -970,9 +990,9 @@ impl Fnv1a {
     }
 }
 
-fn fingerprint_knot(hash: &mut Fnv1a, kind: &crate::foundation::KnotKind) {
+fn fingerprint_knot(hash: &mut Fnv1a, knot: &ResolvedKnot, paths: &[String], cmds: &[String]) {
     use crate::foundation::KnotKind;
-    match kind {
+    match &knot.kind {
         KnotKind::Constant { domain, value } => {
             hash.u8(0);
             domain_hash(hash, *domain);
@@ -1103,15 +1123,15 @@ fn fingerprint_knot(hash: &mut Fnv1a, kind: &crate::foundation::KnotKind) {
             domain_hash(hash, *from);
             domain_hash(hash, *to);
         }
-        KnotKind::SignalOut { path, domain } => {
+        KnotKind::SignalOut { domain, .. } => {
             hash.u8(26);
-            hash.bytes(path.as_bytes());
+            hash.bytes(paths[usize::from(knot.path.expect("interned path"))].as_bytes());
             hash.u8(0);
             domain_hash(hash, *domain);
         }
-        KnotKind::EmitCommand { name } => {
+        KnotKind::EmitCommand { .. } => {
             hash.u8(27);
-            hash.bytes(name.as_bytes());
+            hash.bytes(cmds[usize::from(knot.cmd.expect("interned command"))].as_bytes());
             hash.u8(0);
         }
     }

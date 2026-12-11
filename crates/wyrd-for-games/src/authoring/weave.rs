@@ -15,8 +15,6 @@ use crate::ValidationError;
 use schemars::JsonSchema;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "schema")]
-use std::borrow::ToOwned;
 
 /// Serializable author reference to a named knot port.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +131,26 @@ impl Weave {
             numeric: self.numeric,
             knots: self.knots.clone(),
             threads: self.threads.clone(),
+        }
+    }
+
+    /// Borrow the `WeaveDef` wire fields for both text encoders.
+    #[cfg(any(feature = "serde-json", feature = "serde-ron"))]
+    pub(super) fn wire_ref(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        #[serde(rename = "WeaveDef")]
+        struct WeaveDefRef<'a> {
+            id: &'a str,
+            numeric: NumericPath,
+            knots: &'a [KnotDef],
+            threads: &'a [ThreadDef],
+        }
+
+        WeaveDefRef {
+            id: self.id(),
+            numeric: self.numeric(),
+            knots: self.knots(),
+            threads: self.threads(),
         }
     }
 

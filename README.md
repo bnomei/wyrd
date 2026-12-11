@@ -11,13 +11,13 @@ Wyrd is a Rust library for composing game behavior as validated signal graphs. Y
 `Weave`, bind it once into dense runtime state, sample host inputs, settle the graph, and apply
 its outputs back to your game.
 
-**Status:** Wyrd 0.5 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
+**Status:** Wyrd 0.6 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
 feature matrix, public Rustdoc, and package manifest; the publish workflow creates and cross-checks
 the exact package artifacts. Minor 0.x releases may make breaking public-API
 changes; patch releases preserve the public Rust API unless the changelog calls out a required
 correction.
 
-**Engine-neutral** · **`no_std` + `alloc`** · **`f32` or Q16 `i32` signals** · **Bevy 0.19 adapter**
+**Engine-neutral** · **`no_std` + `alloc`** · **`f32` or Q16 `i32` signals** · **Bevy 0.20 adapter**
 
 ## When Wyrd fits
 
@@ -67,7 +67,7 @@ That keeps a puzzle rule portable between engines and makes world ownership expl
 ### Prerequisites
 
 - Rust 1.75 or later
-- Rust 1.95 or later when using the Bevy adapter
+- Rust 1.97.1 or later when using the Bevy adapter
 
 Add the engine-neutral package under the `wyrd` crate name:
 
@@ -79,7 +79,7 @@ This writes the following dependency entry:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.5.0" }
+wyrd = { package = "wyrd-for-games", version = "0.6.0" }
 ```
 
 To verify a checkout with a small end-to-end test:
@@ -171,7 +171,7 @@ the Bevy adapter.
 | Package | Use it for |
 | --- | --- |
 | [`wyrd-for-games`](https://crates.io/crates/wyrd-for-games) | The engine-neutral `wyrd` crate: signals, authoring, validation, binding, runtime, and headless hosts |
-| [`wyrd-for-games-bevy`](https://crates.io/crates/wyrd-for-games-bevy) | The `wyrd_bevy` crate: Bevy 0.19 scheduling and host-integration helpers for the `f32` path |
+| [`wyrd-for-games-bevy`](https://crates.io/crates/wyrd-for-games-bevy) | The `wyrd_bevy` crate: Bevy 0.20 scheduling and host-integration helpers for the `f32` path |
 
 The dependency direction stays one-way:
 
@@ -223,8 +223,8 @@ Add both published packages under their library target names:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.5.0" }
-wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.5.0" }
+wyrd = { package = "wyrd-for-games", version = "0.6.0" }
+wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.6.0" }
 ```
 
 Use the adapter through `wyrd_bevy` alongside the engine-neutral `wyrd` API.
@@ -310,7 +310,7 @@ path and the allocator supplied by the host application:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.5.0", default-features = false, features = ["alloc", "signal-i32"] }
+wyrd = { package = "wyrd-for-games", version = "0.6.0", default-features = false, features = ["alloc", "signal-i32"] }
 ```
 
 Bind a Weave when loading a room or scene, resolve its dense sense/path handles

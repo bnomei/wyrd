@@ -211,6 +211,7 @@ pub(crate) enum KindTag {
     },
     Delay {
         ticks: u16,
+        offset: u16,
     },
     /// Split Calc ops into dedicated tags so hot chains monomorphize the op.
     CalcAdd {
@@ -340,7 +341,11 @@ impl KindTag {
                 TimerMode::PulseHold => KindTag::TimerPulseHold { ticks: *ticks },
                 TimerMode::FedCountdown => KindTag::TimerFedCountdown { ticks: *ticks },
             },
-            KnotKind::Delay { ticks } => KindTag::Delay { ticks: *ticks },
+            // Bind assigns a checked offset to each nonempty ring.
+            KnotKind::Delay { ticks } => KindTag::Delay {
+                ticks: *ticks,
+                offset: 0,
+            },
             KnotKind::Calc { domain, op } => match (op, domain) {
                 (CalcOp::Add, domain) => KindTag::CalcAdd { domain: *domain },
                 (CalcOp::Sub, domain) => KindTag::CalcSub { domain: *domain },

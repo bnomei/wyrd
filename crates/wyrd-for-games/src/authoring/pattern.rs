@@ -17,8 +17,6 @@ use crate::{KnotDef, PortRefDef, ThreadDef, ValidationError, WeaveDef};
 use schemars::JsonSchema;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "schema")]
-use std::borrow::ToOwned;
 
 /// Named export of an inner knot port for parent-weave wiring.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,52 +111,63 @@ impl TryFrom<PatternDef> for Pattern {
                 reason: "pattern inner knot ids must contain no slash",
             });
         }
-        let index: BTreeMap<&str, &KnotDef> =
-            def.inner.knots.iter().map(|k| (k.id.as_str(), k)).collect();
+        let index = (def.inputs.len() + def.outputs.len() > 2).then(|| {
+            def.inner
+                .knots
+                .iter()
+                .map(|k| (k.id.as_str(), k))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let lookup = |id: &str| match &index {
+            Some(index) => index.get(id).copied(),
+            // Match collection into the map: the last duplicate supplies the kind.
+            None => def.inner.knots.iter().rfind(|k| k.id == id),
+        };
         let mut names = BTreeSet::new();
-        let mut external = BTreeSet::new();
-        let internally_connected: BTreeSet<(String, String)> = def
-            .inner
-            .threads
-            .iter()
-            .map(|thread| (thread.to.knot.clone(), thread.to.port.clone()))
-            .collect();
-        let mut physical_inputs: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut external = BTreeMap::new();
+        let internally_connected = (def.inputs.len() > 1).then(|| {
+            def.inner
+                .threads
+                .iter()
+                .map(|t| (t.to.knot.as_str(), t.to.port.as_str()))
+                .collect::<BTreeSet<_>>()
+        });
         for export in &def.inputs {
-            if !names.insert(export.name.as_str()) {
+            if def.inputs.len() > 1 && !names.insert(export.name.as_str()) {
                 return Err(ValidationError::DuplicateExport {
                     export: export.name.clone(),
                 });
             }
-            check_export(&index, export, PortDir::In)?;
-            let endpoint = (export.port.knot.clone(), export.port.port.clone());
-            if internally_connected.contains(&endpoint) {
+            check_export(lookup(&export.port.knot), export, PortDir::In)?;
+            let endpoint = (export.port.knot.as_str(), export.port.port.as_str());
+            let connected = match &internally_connected {
+                Some(set) => set.contains(&endpoint),
+                None => def.inner.threads.iter().any(|t| t.to == export.port),
+            };
+            if connected {
                 return Err(ValidationError::PatternInputAlreadyConnected {
                     export: export.name.clone(),
                     knot_id: export.port.knot.clone(),
                     port: export.port.port.clone(),
                 });
             }
-            if let Some(first_export) =
-                physical_inputs.insert(endpoint.clone(), export.name.clone())
-            {
+            if let Some(first_export) = external.insert(endpoint, export.name.as_str()) {
                 return Err(ValidationError::DuplicatePatternInput {
-                    knot_id: endpoint.0,
-                    port: endpoint.1,
-                    first_export,
+                    knot_id: export.port.knot.clone(),
+                    port: export.port.port.clone(),
+                    first_export: String::from(first_export),
                     duplicate_export: export.name.clone(),
                 });
             }
-            external.insert(endpoint);
         }
         names.clear();
         for export in &def.outputs {
-            if !names.insert(export.name.as_str()) {
+            if def.outputs.len() > 1 && !names.insert(export.name.as_str()) {
                 return Err(ValidationError::DuplicateExport {
                     export: export.name.clone(),
                 });
             }
-            check_export(&index, export, PortDir::Out)?;
+            check_export(lookup(&export.port.knot), export, PortDir::Out)?;
         }
         crate::authoring::validate::validate_def_with_external_inputs(&def.inner, &external)?;
         Ok(Self {
@@ -182,16 +191,13 @@ impl From<Pattern> for PatternDef {
 }
 
 fn check_export(
-    index: &BTreeMap<&str, &KnotDef>,
+    knot: Option<&KnotDef>,
     export: &PatternExportDef,
     expected: PortDir,
 ) -> Result<(), ValidationError> {
-    let knot =
-        index
-            .get(export.port.knot.as_str())
-            .ok_or_else(|| ValidationError::UnknownKnot {
-                knot_id: export.port.knot.clone(),
-            })?;
+    let knot = knot.ok_or_else(|| ValidationError::UnknownKnot {
+        knot_id: export.port.knot.clone(),
+    })?;
     let ports = ports_of(&knot.kind);
     let info = ports
         .iter()
@@ -215,8 +221,14 @@ fn check_export(
 pub(crate) struct ExpandedPattern {
     pub knots: Vec<KnotDef>,
     pub threads: Vec<ThreadDef>,
-    pub inputs: BTreeMap<String, PortRefDef>,
-    pub outputs: BTreeMap<String, PortRefDef>,
+}
+
+pub(super) fn prefixed(instance_id: &str, knot: &str) -> String {
+    let mut name = String::with_capacity(instance_id.len() + 1 + knot.len());
+    name.push_str(instance_id);
+    name.push('/');
+    name.push_str(knot);
+    name
 }
 
 pub(crate) fn expand(
@@ -229,13 +241,12 @@ pub(crate) fn expand(
             reason: "pattern instance ids must be non-empty and contain no slash",
         });
     }
-    let prefix = format_prefix(instance_id);
     let knots = pattern
         .inner
         .knots
         .iter()
         .map(|knot| KnotDef {
-            id: prefixed(&prefix, &knot.id),
+            id: prefixed(instance_id, &knot.id),
             kind: knot.kind.clone(),
         })
         .collect();
@@ -245,53 +256,14 @@ pub(crate) fn expand(
         .iter()
         .map(|thread| ThreadDef {
             from: PortRefDef::new(
-                prefixed(&prefix, &thread.from.knot),
+                prefixed(instance_id, &thread.from.knot),
                 thread.from.port.clone(),
             ),
-            to: PortRefDef::new(prefixed(&prefix, &thread.to.knot), thread.to.port.clone()),
+            to: PortRefDef::new(
+                prefixed(instance_id, &thread.to.knot),
+                thread.to.port.clone(),
+            ),
         })
         .collect();
-    let inputs = pattern
-        .inputs
-        .iter()
-        .map(|export| {
-            (
-                export.name.clone(),
-                PortRefDef::new(
-                    prefixed(&prefix, &export.port.knot),
-                    export.port.port.clone(),
-                ),
-            )
-        })
-        .collect();
-    let outputs = pattern
-        .outputs
-        .iter()
-        .map(|export| {
-            (
-                export.name.clone(),
-                PortRefDef::new(
-                    prefixed(&prefix, &export.port.knot),
-                    export.port.port.clone(),
-                ),
-            )
-        })
-        .collect();
-    Ok(ExpandedPattern {
-        knots,
-        threads,
-        inputs,
-        outputs,
-    })
-}
-
-fn format_prefix(instance_id: &str) -> String {
-    let mut value = String::from(instance_id);
-    value.push('/');
-    value
-}
-fn prefixed(prefix: &str, knot: &str) -> String {
-    let mut value = String::from(prefix);
-    value.push_str(knot);
-    value
+    Ok(ExpandedPattern { knots, threads })
 }

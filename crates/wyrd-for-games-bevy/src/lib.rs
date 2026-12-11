@@ -1,4 +1,4 @@
-//! Thin Bevy 0.19 bridge for Wyrd — no graph topology on Entities.
+//! Thin Bevy 0.20 bridge for Wyrd — no graph topology on Entities.
 //!
 //! Host tick order: [`WyrdSet::Sample`] → [`WyrdSet::Loom`] → [`WyrdSet::Apply`].
 //! The plugin only drives loom; games own sample/apply systems. Bevy
@@ -475,7 +475,9 @@ impl Plugin for WyrdPlugin {
 ///
 /// Loom is infallible after a successful bind (validate already ran).
 pub fn loom_all(mut world: ResMut<WyrdWorld>) {
-    for (_, inst) in world.iter_mut() {
+    // Slots after the last live instance can remain vacant after a room unload.
+    let live = world.len();
+    for (_, inst) in world.iter_mut().take(live) {
         inst.runtime.begin_frame(HostTime { tick: inst.tick });
         inst.runtime.loom();
         inst.tick = inst.tick.wrapping_add(1);

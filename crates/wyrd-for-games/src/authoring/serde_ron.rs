@@ -78,7 +78,7 @@ pub fn from_ron(text: &str) -> Result<Weave, RonCodecError> {
 
 /// Pretty-print a weave definition as RON.
 pub fn to_ron(weave: &Weave) -> Result<String, RonCodecError> {
-    ron::ser::to_string_pretty(&weave.to_def(), ron::ser::PrettyConfig::default())
+    ron::ser::to_string_pretty(&weave.wire_ref(), ron::ser::PrettyConfig::default())
         .map_err(RonCodecError::Serialize)
 }
 

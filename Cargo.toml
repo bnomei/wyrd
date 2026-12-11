@@ -14,15 +14,14 @@ default-members = [
 exclude = ["integrations/wyrd-moirai"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/bnomei/wyrd"
-homepage = "https://github.com/bnomei/wyrd"
 rust-version = "1.75"
 
 [workspace.dependencies]
-wyrd-for-games = { path = "crates/wyrd-for-games", version = "0.5.0", default-features = false }
+wyrd-for-games = { path = "crates/wyrd-for-games", version = "0.6.0", default-features = false }
 no-std-compat = { version = "0.4", default-features = false }
 libm = { version = "0.2.16", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
@@ -30,7 +29,7 @@ ron = { version = "0.12", default-features = false }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # Keep schema generation opt-in: it is only enabled by wyrd-for-games' `schema`
 # feature, never by the default or no_std feature sets.
-schemars = { version = "0.8.22", default-features = false, features = ["derive"] }
+schemars = { version = "1.2.3", default-features = false, features = ["derive"] }
 
 [profile.release]
 lto = true

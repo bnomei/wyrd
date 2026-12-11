@@ -3,7 +3,7 @@
 use std::string::String;
 use std::vec::Vec;
 
-use crate::authoring::{BuildError, Weave};
+use crate::authoring::{BuildError, KnotDef, Weave, WeaveDef};
 use crate::foundation::{KnotKind, NumericPath, SignalDomain};
 use crate::runtime_impl::error::{RecipeError, RecipeResolveError};
 use crate::runtime_impl::{BindOpts, PortWriter, Runtime};
@@ -12,8 +12,6 @@ use crate::runtime_impl::{BindOpts, PortWriter, Runtime};
 use schemars::JsonSchema;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "schema")]
-use std::borrow::ToOwned;
 
 /// A reusable graph with statically named, runtime-resolved ports.
 ///
@@ -47,7 +45,7 @@ pub trait Recipe: Sized {
 
     /// Derive this recipe's deterministic endpoint manifest from its weave.
     fn manifest() -> Result<RecipeManifest, RecipeError> {
-        Ok(RecipeManifest::from_weave(&Self::weave()?))
+        Ok(RecipeManifest::from_owned_weave(Self::weave()?))
     }
 }
 
@@ -105,51 +103,82 @@ pub struct RecipeManifest {
     pub emit_commands: Vec<EmitCommandManifest>,
 }
 
-impl RecipeManifest {
-    /// Extract a manifest from an already validated weave.
-    pub fn from_weave(weave: &Weave) -> Self {
-        let mut signal_inputs = Vec::new();
-        let mut signal_outputs = Vec::new();
-        let mut emit_commands = Vec::new();
-
-        for knot in weave.knots() {
-            match &knot.kind {
-                KnotKind::SignalIn { domain } => signal_inputs.push(SignalInManifest {
-                    knot: knot.id.clone(),
+// The same match borrows fields from &KnotDef or &mut KnotDef. Materialize
+// only endpoint strings, by cloning from the former or taking from the latter.
+macro_rules! collect_endpoints {
+    ($manifest:ident, $knots:expr, $string:path) => {
+        for KnotDef { id, kind } in $knots {
+            match kind {
+                KnotKind::SignalIn { domain } => $manifest.signal_inputs.push(SignalInManifest {
+                    knot: $string(id),
                     domain: *domain,
                 }),
-                KnotKind::SignalOut { path, domain } => signal_outputs.push(SignalOutManifest {
-                    knot: knot.id.clone(),
-                    path: path.clone(),
-                    domain: *domain,
-                }),
-                KnotKind::EmitCommand { name } => emit_commands.push(EmitCommandManifest {
-                    knot: knot.id.clone(),
-                    name: name.clone(),
-                }),
+                KnotKind::SignalOut { path, domain } => {
+                    $manifest.signal_outputs.push(SignalOutManifest {
+                        knot: $string(id),
+                        path: $string(path),
+                        domain: *domain,
+                    })
+                }
+                KnotKind::EmitCommand { name } => {
+                    $manifest.emit_commands.push(EmitCommandManifest {
+                        knot: $string(id),
+                        name: $string(name),
+                    })
+                }
                 _ => {}
             }
         }
+    };
+}
 
-        signal_inputs.sort_by(|left, right| left.knot.cmp(&right.knot));
-        signal_outputs.sort_by(|left, right| {
+impl RecipeManifest {
+    /// Extract a manifest from an already validated weave.
+    pub fn from_weave(weave: &Weave) -> Self {
+        let mut manifest = Self::empty(String::from(weave.id()), weave.numeric());
+        collect_endpoints!(manifest, weave.knots(), String::clone);
+        manifest.sorted()
+    }
+
+    fn from_owned_weave(weave: Weave) -> Self {
+        fn take_name(name: &mut String) -> String {
+            core::mem::take(name).into_boxed_str().into_string()
+        }
+        let WeaveDef {
+            id,
+            numeric,
+            mut knots,
+            ..
+        } = weave.into();
+        let mut manifest = Self::empty(id.into_boxed_str().into_string(), numeric);
+        collect_endpoints!(manifest, &mut knots, take_name);
+        manifest.sorted()
+    }
+
+    fn empty(weave_id: String, numeric: NumericPath) -> Self {
+        Self {
+            weave_id,
+            numeric,
+            signal_inputs: Vec::new(),
+            signal_outputs: Vec::new(),
+            emit_commands: Vec::new(),
+        }
+    }
+
+    fn sorted(mut self) -> Self {
+        self.signal_inputs
+            .sort_unstable_by(|left, right| left.knot.cmp(&right.knot));
+        self.signal_outputs.sort_unstable_by(|left, right| {
             left.path
                 .cmp(&right.path)
                 .then_with(|| left.knot.cmp(&right.knot))
         });
-        emit_commands.sort_by(|left, right| {
+        self.emit_commands.sort_unstable_by(|left, right| {
             left.name
                 .cmp(&right.name)
                 .then_with(|| left.knot.cmp(&right.knot))
         });
-
-        Self {
-            weave_id: String::from(weave.id()),
-            numeric: weave.numeric(),
-            signal_inputs,
-            signal_outputs,
-            emit_commands,
-        }
+        self
     }
 }
 

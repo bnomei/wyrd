@@ -5,9 +5,10 @@
 //! catalog port names and directions before threads are recorded. Final
 //! structural checks (cycles, fan-in, budgets) run in [`WeaveBuilder::build`].
 
+use alloc::borrow::Cow;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::string::String;
 use std::vec::Vec;
 
@@ -15,7 +16,7 @@ use crate::foundation::{
     port_domain, port_slot, ports_of, KnotKind, NumericPath, PortDir, PortDomain, PortSlot,
 };
 
-use crate::authoring::pattern::{expand, Pattern};
+use crate::authoring::pattern::{expand, prefixed, Pattern};
 use crate::{BuildError, KnotDef, PortRefDef, ThreadDef, ValidationError, Weave, WeaveDef};
 
 static NEXT_OWNER: AtomicUsize = AtomicUsize::new(1);
@@ -32,7 +33,7 @@ pub struct KnotHandle {
 pub struct InputPort {
     owner: usize,
     knot: u16,
-    name: String,
+    name: Cow<'static, str>,
 }
 
 /// Catalog-checked output endpoint for connecting a thread.
@@ -40,7 +41,7 @@ pub struct InputPort {
 pub struct OutputPort {
     owner: usize,
     knot: u16,
-    name: String,
+    name: Cow<'static, str>,
 }
 
 /// Expanded pattern include: export names map to parent-builder ports.
@@ -133,16 +134,16 @@ impl WeaveBuilder {
                 reason: "knot ids must be non-empty",
             });
         }
-        if self.names.contains_key(&id) {
+        let Entry::Vacant(entry) = self.names.entry(id.clone()) else {
             return Err(BuildError::DuplicateKnotId { knot_id: id });
-        }
+        };
         let index =
             u16::try_from(self.knots.len()).map_err(|_| BuildError::RepresentationOverflow {
                 what: "knot",
                 actual: self.knots.len(),
                 limit: u16::MAX as usize,
             })?;
-        self.names.insert(id.clone(), index);
+        entry.insert(index);
         self.knots.push(KnotDef { id, kind });
         Ok(KnotHandle {
             owner: self.owner,
@@ -190,10 +191,10 @@ impl WeaveBuilder {
             if from_domain != to_domain {
                 return Err(BuildError::SignalDomainMismatch {
                     from_knot: from_knot.id.clone(),
-                    from_port: from.name,
+                    from_port: from.name.into_owned(),
                     from_domain,
                     to_knot: to_knot.id.clone(),
-                    to_port: to.name,
+                    to_port: to.name.into_owned(),
                     to_domain,
                 });
             }
@@ -238,32 +239,40 @@ impl WeaveBuilder {
             self.knots.push(knot);
         }
         self.threads.extend(expanded.threads);
-        let inputs = expanded
-            .inputs
-            .into_iter()
-            .map(|(name, port)| {
-                let knot = self.names[port.knot.as_str()];
+        let mut key = String::new();
+        let mut resolve = |port: &PortRefDef| {
+            if key.is_empty() {
+                key = prefixed(&instance_id, &port.knot);
+            } else {
+                key.truncate(instance_id.len() + 1);
+                key.push_str(&port.knot);
+            }
+            self.names[key.as_str()]
+        };
+        let inputs = pattern
+            .inputs()
+            .iter()
+            .map(|export| {
                 (
-                    name,
+                    export.name.clone(),
                     InputPort {
                         owner: self.owner,
-                        knot,
-                        name: port.port,
+                        knot: resolve(&export.port),
+                        name: Cow::Owned(export.port.port.clone()),
                     },
                 )
             })
             .collect();
-        let outputs = expanded
-            .outputs
-            .into_iter()
-            .map(|(name, port)| {
-                let knot = self.names[port.knot.as_str()];
+        let outputs = pattern
+            .outputs()
+            .iter()
+            .map(|export| {
                 (
-                    name,
+                    export.name.clone(),
                     OutputPort {
                         owner: self.owner,
-                        knot,
-                        name: port.port,
+                        knot: resolve(&export.port),
+                        name: Cow::Owned(export.port.port.clone()),
                     },
                 )
             })
@@ -277,12 +286,14 @@ impl WeaveBuilder {
 
     /// Validate structure and produce an immutable [`Weave`].
     pub fn build(self) -> Result<Weave, ValidationError> {
-        Weave::try_from(WeaveDef {
+        let def = WeaveDef {
             id: self.id,
             numeric: self.numeric,
             knots: self.knots,
             threads: self.threads,
-        })
+        };
+        super::validate::validate_builder_def(&def, &self.names)?;
+        Ok(Weave::from_validated(def))
     }
 
     fn endpoint(
@@ -290,7 +301,7 @@ impl WeaveBuilder {
         knot: &KnotHandle,
         name: &str,
         expected: PortDir,
-    ) -> Result<String, BuildError> {
+    ) -> Result<Cow<'static, str>, BuildError> {
         if knot.owner != self.owner {
             return Err(BuildError::ForeignHandle);
         }
@@ -316,7 +327,7 @@ impl WeaveBuilder {
                 actual: info.dir,
             });
         }
-        Ok(String::from(name))
+        Ok(Cow::Borrowed(info.name))
     }
 }
 

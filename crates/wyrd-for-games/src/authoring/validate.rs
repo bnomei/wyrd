@@ -13,8 +13,8 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::foundation::{
-    port_domain, port_slot, ports_of, KnotKind, NumericPath, PortDir, PortDomain, PortSlot, Signal,
-    SignalDomain, ONE, ZERO,
+    port_domain, port_slot, ports_of, KnotId, KnotKind, NumericPath, PortDir, PortDomain, PortSlot,
+    Signal, SignalDomain, ONE, ZERO,
 };
 
 use crate::{ValidationError, Weave, WeaveDef};
@@ -153,30 +153,88 @@ impl fmt::Display for ValidateReport {
     }
 }
 
-/// Hard budget check only; discards soft warnings.
+/// Hard budget check only; does not collect soft warnings.
 pub fn validate(weave: &Weave, budget: &Budget) -> Result<(), ValidationError> {
-    validate_report(weave, budget).map(|_| ())
+    validate_budget::<false>(weave, budget, None).map(drop)
 }
 
 /// Hard budget check plus soft-limit warnings for tooling.
 pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport, ValidationError> {
+    let mut report = ValidateReport::default();
+    validate_budget::<false>(weave, budget, Some(&mut report.warnings))?;
+    Ok(report)
+}
+
+#[derive(Default)]
+pub(crate) struct CompileWalk {
+    pub(crate) topo: Vec<KnotId>,
+    // Present only for a complete compile walk; indexed by authored thread position.
+    pub(crate) endpoints: Option<Vec<(u16, u16)>>,
+}
+
+pub(crate) fn validate_compile_walk(
+    weave: &Weave,
+    budget: &Budget,
+) -> Result<CompileWalk, ValidationError> {
+    validate_budget::<true>(weave, budget, None)
+}
+
+// Both traversals check thread count first: the last valid index is at most 65,534.
+const NO_EDGE: u16 = u16::MAX;
+
+fn validate_budget<const KEEP_ORDER: bool>(
+    weave: &Weave,
+    budget: &Budget,
+    warnings: Option<&mut Vec<BudgetWarning>>,
+) -> Result<CompileWalk, ValidationError> {
     let knots = weave.knots();
     let threads = weave.threads();
     budget_limit("knots", knots.len(), budget.max_knots as usize, None)?;
     budget_limit("threads", threads.len(), budget.max_threads as usize, None)?;
+
+    if threads.is_empty() {
+        // Every knot is a root. The normal ready stack visits them in reverse order.
+        for knot in knots.iter().rev() {
+            budget_limit(
+                "delay path sum",
+                delay_ticks(&knot.kind) as usize,
+                budget.max_delay_path_sum as usize,
+                Some(&knot.id),
+            )?;
+        }
+        if let Some(warnings) = warnings {
+            if knots.len() > budget.soft_knots as usize {
+                warnings.push(BudgetWarning::SoftKnots {
+                    count: knots.len() as u16,
+                    soft: budget.soft_knots,
+                });
+            }
+        }
+        return Ok(CompileWalk {
+            topo: if KEEP_ORDER {
+                (0..knots.len() as u16)
+                    .rev()
+                    .map(KnotId::from_raw)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            endpoints: KEEP_ORDER.then(Vec::new),
+        });
+    }
 
     let index: BTreeMap<&str, usize> = knots
         .iter()
         .enumerate()
         .map(|(i, knot)| (knot.id.as_str(), i))
         .collect();
-    let mut adj = vec![Vec::new(); knots.len()];
+    let mut edges = Vec::with_capacity(threads.len());
     let mut indeg = vec![0u16; knots.len()];
     let mut fan_out = vec![0u16; knots.len()];
     for thread in threads {
         let from = index[thread.from.knot.as_str()];
         let to = index[thread.to.knot.as_str()];
-        adj[from].push(to);
+        edges.push((from as u16, to as u16)); // Counts passed the u16 hard limits.
         indeg[to] = indeg[to].saturating_add(1);
         fan_out[from] = fan_out[from].saturating_add(1);
         budget_limit(
@@ -185,6 +243,13 @@ pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport,
             budget.max_fan_out as usize,
             Some(&knots[from].id),
         )?;
+    }
+
+    // Rewrite (source, target) to (next edge, target). Prepending backwards
+    // keeps siblings in authored order; even 65,535 threads end at index 65,534.
+    let mut heads = vec![NO_EDGE; knots.len()];
+    for (i, (source, _)) in edges.iter_mut().enumerate().rev() {
+        *source = core::mem::replace(&mut heads[usize::from(*source)], i as u16);
     }
 
     let mut queue: Vec<usize> = indeg
@@ -197,6 +262,7 @@ pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport,
         .iter()
         .map(|k| u32::from(delay_ticks(&k.kind)))
         .collect();
+    let mut order = Vec::with_capacity(if KEEP_ORDER { knots.len() } else { 0 });
     while let Some(node) = queue.pop() {
         budget_limit(
             "chain depth",
@@ -210,7 +276,18 @@ pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport,
             budget.max_delay_path_sum as usize,
             Some(&knots[node].id),
         )?;
-        for &next in &adj[node] {
+        if KEEP_ORDER {
+            order.push(KnotId::try_from(node).expect("knot count passed the u16 budget"));
+        }
+        let mut edge = heads[node];
+        while edge != NO_EDGE {
+            let (link, target) = edges[usize::from(edge)];
+            // After reading its link, this edge will not be visited again.
+            if KEEP_ORDER {
+                edges[usize::from(edge)].0 = node as u16;
+            }
+            edge = link;
+            let next = usize::from(target);
             depth[next] = depth[next].max(depth[node].saturating_add(1));
             delay_sum[next] = delay_sum[next]
                 .max(delay_sum[node].saturating_add(u32::from(delay_ticks(&knots[next].kind))));
@@ -221,7 +298,17 @@ pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport,
         }
     }
 
-    let mut warnings = Vec::new();
+    let walk = CompileWalk {
+        endpoints: if KEEP_ORDER && order.len() == knots.len() {
+            Some(edges)
+        } else {
+            None
+        },
+        topo: order,
+    };
+    let Some(warnings) = warnings else {
+        return Ok(walk);
+    };
     if knots.len() > budget.soft_knots as usize {
         warnings.push(BudgetWarning::SoftKnots {
             count: knots.len() as u16,
@@ -252,16 +339,41 @@ pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport,
             });
         }
     }
-    Ok(ValidateReport { warnings })
+    Ok(walk)
 }
 
 pub(crate) fn validate_def(def: &WeaveDef) -> Result<(), ValidationError> {
-    validate_def_with_external_inputs(def, &BTreeSet::new())
+    validate_def_with_external_inputs(def, &BTreeMap::new())
+}
+
+// Temporary, in author thread order; never retained by Weave or runtime.
+struct CheckedThread {
+    from: u16,
+    to: u16,
+    next_out: u16,
+    from_slot: PortSlot,
+    to_slot: PortSlot,
 }
 
 pub(crate) fn validate_def_with_external_inputs(
     def: &WeaveDef,
-    external: &BTreeSet<(String, String)>,
+    external: &BTreeMap<(&str, &str), &str>,
+) -> Result<(), ValidationError> {
+    validate_indexed_def(def, external, None)
+}
+
+// Only the builder maintains this complete id -> insertion position map.
+pub(super) fn validate_builder_def(
+    def: &WeaveDef,
+    names: &BTreeMap<String, u16>,
+) -> Result<(), ValidationError> {
+    validate_indexed_def(def, &BTreeMap::new(), Some(names))
+}
+
+fn validate_indexed_def(
+    def: &WeaveDef,
+    external: &BTreeMap<(&str, &str), &str>,
+    names: Option<&BTreeMap<String, u16>>,
 ) -> Result<(), ValidationError> {
     if def.id.is_empty() {
         return Err(ValidationError::InvalidWeaveId {
@@ -303,48 +415,55 @@ pub(crate) fn validate_def_with_external_inputs(
                 reason: "must be non-empty",
             });
         }
-        if index.insert(knot.id.as_str(), i).is_some() {
+        if names.is_none() && index.insert(knot.id.as_str(), i).is_some() {
             return Err(ValidationError::DuplicateKnotId {
                 knot_id: knot.id.clone(),
             });
         }
         validate_kind(knot)?;
     }
-    let mut fan = BTreeSet::new();
-    let mut adj = vec![Vec::new(); def.knots.len()];
-    let mut indeg = vec![0u32; def.knots.len()];
+    let lookup = |id: &str| match names {
+        Some(names) => names.get(id).copied().map(usize::from),
+        None => index.get(id).copied(),
+    };
+    let mut wired_inputs = vec![0u8; def.knots.len()];
+    let mut heads = vec![NO_EDGE; def.knots.len()];
+    let mut checked = Vec::with_capacity(def.threads.len());
     for thread in &def.threads {
-        let &from =
-            index
-                .get(thread.from.knot.as_str())
-                .ok_or_else(|| ValidationError::UnknownKnot {
-                    knot_id: thread.from.knot.clone(),
-                })?;
-        let &to =
-            index
-                .get(thread.to.knot.as_str())
-                .ok_or_else(|| ValidationError::UnknownKnot {
-                    knot_id: thread.to.knot.clone(),
-                })?;
-        check_port(&def.knots[from], &thread.from.port, PortDir::Out)?;
-        check_port(&def.knots[to], &thread.to.port, PortDir::In)?;
-        if !fan.insert((to, thread.to.port.as_str())) {
+        let from = lookup(&thread.from.knot).ok_or_else(|| ValidationError::UnknownKnot {
+            knot_id: thread.from.knot.clone(),
+        })?;
+        let to = lookup(&thread.to.knot).ok_or_else(|| ValidationError::UnknownKnot {
+            knot_id: thread.to.knot.clone(),
+        })?;
+        let from_slot = check_port(&def.knots[from], &thread.from.port, PortDir::Out)?;
+        let to_slot = check_port(&def.knots[to], &thread.to.port, PortDir::In)?;
+        let bit = 1u8 << to_slot.get();
+        if wired_inputs[to] & bit != 0 {
             return Err(ValidationError::FanIn {
                 knot_id: thread.to.knot.clone(),
                 port: thread.to.port.clone(),
             });
         }
-        adj[from].push(to);
-        indeg[to] += 1;
+        wired_inputs[to] |= bit;
+        // Knot and thread counts passed the u16 limits above.
+        let next_out = core::mem::replace(&mut heads[from], checked.len() as u16);
+        checked.push(CheckedThread {
+            from: from as u16,
+            to: to as u16,
+            next_out,
+            from_slot,
+            to_slot,
+        });
     }
     for (i, knot) in def.knots.iter().enumerate() {
         for port in ports_of(&knot.kind) {
             if port.dir != PortDir::In || !required(&knot.kind, port.name, port.required) {
                 continue;
             }
-            let connected = fan.contains(&(i, port.name));
-            let exported = external.contains(&(knot.id.clone(), String::from(port.name)));
-            if !connected && !exported {
+            if wired_inputs[i] & (1u8 << port.slot.get()) == 0
+                && !external.contains_key(&(knot.id.as_str(), port.name))
+            {
                 return Err(ValidationError::UnconnectedRequired {
                     knot_id: knot.id.clone(),
                     port: String::from(port.name),
@@ -352,29 +471,47 @@ pub(crate) fn validate_def_with_external_inputs(
             }
         }
     }
-    let mut queue: Vec<usize> = indeg
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| (*d == 0).then_some(i))
-        .collect();
-    let mut seen = 0usize;
-    while let Some(node) = queue.pop() {
-        seen += 1;
-        for &next in &adj[node] {
-            indeg[next] -= 1;
-            if indeg[next] == 0 {
-                queue.push(next);
+    if !def.threads.is_empty() {
+        // Each accepted internal thread occupied exactly one distinct input slot.
+        let mut indeg = wired_inputs;
+        let mut queue: Vec<usize> = indeg
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                *d = d.count_ones() as u8;
+                (*d == 0).then_some(i)
+            })
+            .collect();
+        let mut seen = 0usize;
+        while let Some(node) = queue.pop() {
+            seen += 1;
+            // Reversed siblings change neither the count seen nor the residual indegrees.
+            let mut edge = heads[node];
+            while edge != NO_EDGE {
+                let record = &checked[usize::from(edge)];
+                edge = record.next_out;
+                let next = usize::from(record.to);
+                indeg[next] -= 1;
+                if indeg[next] == 0 {
+                    queue.push(next);
+                }
             }
         }
+        if seen != def.knots.len() {
+            let at_knot = indeg
+                .iter()
+                .position(|d| *d != 0)
+                .map(|i| def.knots[i].id.clone());
+            return Err(ValidationError::Cycle { at_knot });
+        }
     }
-    if seen != def.knots.len() {
-        let at_knot = indeg
-            .iter()
-            .position(|d| *d != 0)
-            .map(|i| def.knots[i].id.clone());
-        return Err(ValidationError::Cycle { at_knot });
-    }
-    infer_domains(&def.knots, &def.threads, &index, external)?;
+    infer_domains(
+        &def.knots,
+        &def.threads,
+        |id| lookup(id).expect("validated endpoint"),
+        external,
+        Some(&checked),
+    )?;
     Ok(())
 }
 
@@ -577,15 +714,20 @@ impl Weave {
     /// # Ok::<(), wyrd::ComposeError>(())
     /// ```
     pub fn resolved_port_domains(&self) -> ResolvedPortDomains {
-        let index = self
+        let index: BTreeMap<_, _> = self
             .knots()
             .iter()
             .enumerate()
             .map(|(i, k)| (k.id.as_str(), i))
             .collect();
-        let (offsets, mut inference) =
-            infer_domains(self.knots(), self.threads(), &index, &BTreeSet::new())
-                .expect("Weave already passed domain validation");
+        let (offsets, mut inference) = infer_domains(
+            self.knots(),
+            self.threads(),
+            |id| index[id],
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("Weave already passed domain validation");
         let values = (0..inference.nodes.len())
             .map(|i| {
                 let root = inference.find(i);
@@ -602,10 +744,14 @@ impl Weave {
 fn infer_domains(
     knots: &[crate::KnotDef],
     threads: &[crate::ThreadDef],
-    index: &BTreeMap<&str, usize>,
-    external: &BTreeSet<(String, String)>,
+    lookup: impl Fn(&str) -> usize,
+    external: &BTreeMap<(&str, &str), &str>,
+    checked: Option<&[CheckedThread]>,
 ) -> Result<(Vec<usize>, DomainInference), ValidationError> {
-    let mut inference = DomainInference::default();
+    let port_count = knots.iter().map(|knot| ports_of(&knot.kind).len()).sum();
+    let mut inference = DomainInference {
+        nodes: Vec::with_capacity(port_count),
+    };
     let mut offsets = Vec::with_capacity(knots.len() + 1);
     let mut variables = Vec::new();
 
@@ -636,13 +782,24 @@ fn infer_domains(
     }
 
     offsets.push(inference.nodes.len());
-    for thread in threads {
-        let from_index = index[thread.from.knot.as_str()];
-        let to_index = index[thread.to.knot.as_str()];
-        let from_slot = port_slot(&knots[from_index].kind, &thread.from.port)
-            .expect("ports were checked before domain validation");
-        let to_slot = port_slot(&knots[to_index].kind, &thread.to.port)
-            .expect("ports were checked before domain validation");
+    for (i, thread) in threads.iter().enumerate() {
+        let (from_index, to_index, from_slot, to_slot) = if let Some(checked) = checked {
+            let edge = &checked[i];
+            (
+                usize::from(edge.from),
+                usize::from(edge.to),
+                edge.from_slot,
+                edge.to_slot,
+            )
+        } else {
+            let from = lookup(&thread.from.knot);
+            let to = lookup(&thread.to.knot);
+            let from_slot = port_slot(&knots[from].kind, &thread.from.port)
+                .expect("ports were checked before domain validation");
+            let to_slot = port_slot(&knots[to].kind, &thread.to.port)
+                .expect("ports were checked before domain validation");
+            (from, to, from_slot, to_slot)
+        };
         let from_node = offsets[from_index] + usize::from(from_slot);
         let to_node = offsets[to_index] + usize::from(to_slot);
         inference.nodes[from_node].active = true;
@@ -659,24 +816,20 @@ fn infer_domains(
         }
     }
 
-    let mut external_nodes = Vec::new();
-    for (knot_id, port_name) in external {
-        let knot_index = index[knot_id.as_str()];
+    let mut deferred = BTreeSet::new();
+    for &(knot_id, port_name) in external.keys() {
+        let knot_index = lookup(knot_id);
         let slot = port_slot(&knots[knot_index].kind, port_name)
             .expect("pattern exports were checked before domain validation");
         let node = offsets[knot_index] + usize::from(slot);
         inference.nodes[node].active = true;
-        external_nodes.push(node);
+        deferred.insert(inference.find(node)); // No more unions; roots are stable.
     }
-    let deferred: BTreeSet<usize> = external_nodes
-        .into_iter()
-        .map(|node| inference.find(node))
-        .collect();
 
     for (knot_index, knot) in knots.iter().enumerate() {
         for port in ports_of(&knot.kind) {
             let node = offsets[knot_index] + usize::from(port.slot);
-            if !inference.nodes[node].active {
+            if !inference.nodes[node].active || inference.nodes[node].domain.is_some() {
                 continue;
             }
             validate_resolved_domain(&mut inference, node, &deferred, &knot.id, port.name)?;
@@ -781,6 +934,8 @@ impl DomainInference {
             if left_domain != right_domain {
                 return Some((left_domain, right_domain));
             }
+            // Known domains cannot change; only unresolved components need connectivity.
+            return None;
         }
 
         if self.nodes[left_root].rank < self.nodes[right_root].rank {
@@ -795,7 +950,11 @@ impl DomainInference {
     }
 }
 
-fn check_port(knot: &crate::KnotDef, name: &str, expected: PortDir) -> Result<(), ValidationError> {
+fn check_port(
+    knot: &crate::KnotDef,
+    name: &str,
+    expected: PortDir,
+) -> Result<PortSlot, ValidationError> {
     let ports = ports_of(&knot.kind);
     let info =
         ports
@@ -814,7 +973,7 @@ fn check_port(knot: &crate::KnotDef, name: &str, expected: PortDir) -> Result<()
             actual: info.dir,
         });
     }
-    Ok(())
+    Ok(info.slot)
 }
 
 fn required(kind: &KnotKind, port: &str, catalog: bool) -> bool {

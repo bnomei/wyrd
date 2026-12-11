@@ -204,6 +204,31 @@ fn state_snapshot_fresh_delay_128x4(bencher: Bencher) {
     });
 }
 
+/// Restore a decoded checkpoint into an existing runtime; exclude parsing and bind.
+#[divan::bench(args = [1, 32_768])]
+fn state_restore_delay(bencher: Bencher, ticks: u16) {
+    let (_weave, mut rt) = common::chain_delays(1, ticks);
+    let input = rt.required_sense("in").unwrap();
+    for tick in 0..u64::from(ticks) {
+        rt.begin_frame(HostTime { tick });
+        let pulse = if tick == 0 { ONE } else { ZERO };
+        rt.port_writer().set_sense(input, pulse).unwrap();
+        rt.loom();
+    }
+    let state = rt.snapshot();
+    for _ in 0..2 {
+        rt.restore(&state).unwrap();
+        assert!(rt.outbox().signals().is_empty());
+        rt.begin_frame(HostTime { tick: ticks.into() });
+        rt.loom();
+        assert_eq!(rt.outbox().signals()[0].value, ONE);
+    }
+    bencher.counter(ItemsCount::new(1u64)).bench_local(|| {
+        rt.restore(black_box(&state)).unwrap();
+        black_box(&rt);
+    });
+}
+
 fn sense_values(n: usize, high: bool) -> Vec<Signal> {
     (0..n)
         .map(|i| match (i % 3, high) {

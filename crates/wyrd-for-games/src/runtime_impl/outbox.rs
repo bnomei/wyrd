@@ -106,8 +106,7 @@ pub(crate) fn domain_value_is_valid(domain: SignalDomain, value: Signal) -> bool
         SignalDomain::Count => {
             #[cfg(feature = "signal-f32")]
             {
-                value.is_finite()
-                    && value >= i32::MIN as f32
+                value >= i32::MIN as f32
                     && value < 2_147_483_648.0
                     && value == (value as i32) as f32
             }

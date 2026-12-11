@@ -75,7 +75,7 @@ pub fn from_json(text: &str) -> Result<Weave, JsonCodecError> {
 
 /// Pretty-print a weave definition as JSON.
 pub fn to_json(weave: &Weave) -> Result<String, JsonCodecError> {
-    serde_json::to_string_pretty(&weave.to_def()).map_err(JsonCodecError::Serialize)
+    serde_json::to_string_pretty(&weave.wire_ref()).map_err(JsonCodecError::Serialize)
 }
 
 #[cfg(test)]

@@ -72,6 +72,7 @@ struct LoomState<'a> {
 impl LoomState<'_> {
     fn settle(&mut self, plan: &CompiledPlan) {
         for &idx in &plan.clear_port_idx {
+            let idx = idx as usize;
             debug_assert!(idx < self.port_vals.len());
             self.port_vals[idx] = ZERO;
         }
@@ -99,13 +100,8 @@ impl LoomState<'_> {
         }
 
         for &kid in &plan.topo {
-            let ki = usize::from(kid);
-            let tag = plan.kind_tags[ki];
-            if tag.is_sense() {
-                continue;
-            }
             self.gather_inputs(plan, kid);
-            self.eval_knot(plan, kid, tag);
+            self.eval_knot(plan, kid);
         }
     }
 
@@ -133,19 +129,17 @@ impl LoomState<'_> {
     /// Uses a stack temp when fan-in > 2 so reads stay stable if a knot fans into
     /// itself across slots (max ports per knot is 8).
     fn gather_inputs(&mut self, plan: &CompiledPlan, kid: KnotId) {
-        let ki = usize::from(kid);
-        let start = plan.inbound_off[ki] as usize;
-        let end = plan.inbound_off[ki + 1] as usize;
-        let n = end - start;
-        if n == 0 {
+        let row = plan.inbound_rows[usize::from(kid)];
+        if row.is_empty() {
             return;
         }
-        if n == 1 {
-            let (f, fs, ts) = plan.inbound_edges[start];
-            let v = self.get_port_hot(f, fs);
-            self.set_port_hot(kid, ts, v);
+        if let Some(dest) = row.unary_dest() {
+            let value = self.port_vals[row.address()];
+            self.set_port_hot(kid, dest, value);
             return;
         }
+        let n = row.range_len();
+        let start = row.address();
         if n == 2 {
             let (f0, fs0, ts0) = plan.inbound_edges[start];
             let (f1, fs1, ts1) = plan.inbound_edges[start + 1];
@@ -165,9 +159,9 @@ impl LoomState<'_> {
         }
     }
 
-    fn eval_knot(&mut self, plan: &CompiledPlan, kid: KnotId, tag: KindTag) {
+    fn eval_knot(&mut self, plan: &CompiledPlan, kid: KnotId) {
         let ki = usize::from(kid);
-        match tag {
+        match plan.kind_tags[ki] {
             KindTag::Sense => {}
             KindTag::Not => {
                 let i = self.get_port_hot(kid, PortSlot::new(0));
@@ -298,24 +292,18 @@ impl LoomState<'_> {
                 }
                 self.prev_in[ki] = feed;
             }
-            KindTag::Delay { ticks } => {
+            KindTag::Delay { ticks, offset } => {
                 let i = self.get_port_hot(kid, PortSlot::new(0));
                 if ticks == 0 {
                     self.set_port_hot(kid, PortSlot::new(1), i);
                 } else {
-                    let len = plan.delay_len[ki] as usize;
-                    let off = plan.delay_off[ki] as usize;
+                    let len = usize::from(ticks);
+                    let off = usize::from(offset);
                     let head = self.delay_head[ki] as usize;
                     let o = self.delay_buf[off + head];
                     self.delay_buf[off + head] = i;
                     let next = head + 1;
-                    self.delay_head[ki] = if len.is_power_of_two() {
-                        (next & (len - 1)) as u16
-                    } else if next >= len {
-                        0
-                    } else {
-                        next as u16
-                    };
+                    self.delay_head[ki] = if next == len { 0 } else { next as u16 };
                     self.set_port_hot(kid, PortSlot::new(1), o);
                 }
             }
@@ -754,7 +742,7 @@ fn count_div(a: Signal, b: Signal) -> Signal {
         if b == 0 {
             0.0
         } else {
-            normalize_count(a.checked_div(b).unwrap_or(i32::MAX) as f32)
+            crate::from_count(a.checked_div(b).unwrap_or(i32::MAX))
         }
     }
     #[cfg(feature = "signal-i32")]
@@ -795,7 +783,7 @@ fn level_to_count(value: Signal) -> Signal {
 fn count_abs(value: Signal) -> Signal {
     #[cfg(feature = "signal-f32")]
     {
-        normalize_count(libm::fabsf(value))
+        crate::from_count(libm::fabsf(value) as i32)
     }
     #[cfg(feature = "signal-i32")]
     {
@@ -1175,7 +1163,7 @@ mod sense_dispatch_tests {
             rng: &mut runtime.rng,
         };
         // Settle skips sense dispatch, so exercise its no-op directly after seeding.
-        state.eval_knot(&runtime.plan, kid, KindTag::Sense);
+        state.eval_knot(&runtime.plan, kid);
 
         assert_eq!(state.get_port_hot(kid, PortSlot::new(0)), ONE);
     }
@@ -1299,11 +1287,8 @@ mod sqrt_f32_tests {
 #[inline]
 fn isqrt_u64(mut n: u64) -> u64 {
     let mut result = 0u64;
-    let mut bit = 1u64 << 62;
-
-    while bit > n {
-        bit >>= 2;
-    }
+    // Start at the highest power of four <= n (use 1 for zero).
+    let mut bit = (1u64 << 62) >> ((n | 1).leading_zeros() & !1);
     while bit != 0 {
         let trial = result + bit;
         if n >= trial {

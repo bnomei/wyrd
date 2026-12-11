@@ -41,19 +41,15 @@ pub enum HostCommand {
 /// paths; use this helper when a command list is convenient (tests, scripted
 /// hosts). Reuse `out` across ticks to avoid fresh allocation.
 pub fn append_commands(outbox: Outbox<'_>, out: &mut Vec<HostCommand>) {
-    out.reserve(outbox.signals().len() + outbox.emits().len());
-    for s in outbox.signals() {
-        out.push(HostCommand::SetLevel {
-            path: s.path,
-            value: s.value,
-        });
-    }
-    for e in outbox.emits() {
-        out.push(HostCommand::Emit {
-            cmd: e.cmd,
-            payload: e.payload,
-        });
-    }
+    let signals = outbox.signals().iter().map(|s| HostCommand::SetLevel {
+        path: s.path,
+        value: s.value,
+    });
+    let emits = outbox.emits().iter().map(|e| HostCommand::Emit {
+        cmd: e.cmd,
+        payload: e.payload,
+    });
+    out.extend(signals.chain(emits));
 }
 
 /// Map a loom outbox into a new command vec (allocates). See [`append_commands`].

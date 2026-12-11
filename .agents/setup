@@ -39,10 +39,10 @@ fi
 EOF
 fi
 
-# The Bevy adapter declares Rust 1.95; the core crate's MSRV checks use 1.75.
-rustup toolchain install 1.95 --profile minimal --component rustfmt,clippy
+# The Bevy adapter declares Rust 1.97.1; the core crate's MSRV checks use 1.75.
+rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
 rustup toolchain install 1.75 --profile minimal
-rustup default 1.95
+rustup default 1.97.1
 
 step "Installing repository command-line tools"
 if ! command -v just >/dev/null 2>&1; then

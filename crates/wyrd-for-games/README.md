@@ -71,7 +71,7 @@ and bind them on load, not once per frame.
 
 ## Stability and continuation snapshots
 
-Wyrd 0.5 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
+Wyrd 0.6 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
 patch releases preserve the public Rust API unless the changelog calls out a
 required correction.
 
