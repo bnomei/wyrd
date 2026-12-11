@@ -802,33 +802,26 @@ impl Runtime {
         let mut entries = Vec::new();
         for (name, id) in &self.plan.name_to_id {
             let i = usize::from(*id);
-            match self.plan.knots[i].kind {
-                crate::foundation::KnotKind::SignalIn { .. } => {
-                    entries.push(RuntimeStateEntry::Sense {
-                        knot: name.clone(),
-                        value: data.sense_values[i],
-                    })
-                }
-                crate::foundation::KnotKind::Flag { .. } => entries.push(RuntimeStateEntry::Flag {
+            use crate::foundation::KnotKind;
+            use crate::runtime_impl::kind_tag::KindTag;
+            match (&self.plan.knots[i].kind, self.plan.kind_tags[i]) {
+                (KnotKind::SignalIn { .. }, _) => entries.push(RuntimeStateEntry::Sense {
+                    knot: name.clone(),
+                    value: data.sense_values[i],
+                }),
+                (KnotKind::Flag { .. }, _) => entries.push(RuntimeStateEntry::Flag {
                     knot: name.clone(),
                     value: data.flag[i],
                 }),
-                crate::foundation::KnotKind::Counter => entries.push(RuntimeStateEntry::Counter {
+                (KnotKind::Counter, _) => entries.push(RuntimeStateEntry::Counter {
                     knot: name.clone(),
                     value: data.counter[i],
                 }),
-                crate::foundation::KnotKind::Timer { .. } => {
-                    entries.push(RuntimeStateEntry::Timer {
-                        knot: name.clone(),
-                        remaining: data.timer_left[i],
-                    })
-                }
-                crate::foundation::KnotKind::Delay { .. } => {
-                    let crate::runtime_impl::kind_tag::KindTag::Delay { ticks, offset } =
-                        self.plan.kind_tags[i]
-                    else {
-                        unreachable!("Delay knots compile to Delay tags");
-                    };
+                (KnotKind::Timer { .. }, _) => entries.push(RuntimeStateEntry::Timer {
+                    knot: name.clone(),
+                    remaining: data.timer_left[i],
+                }),
+                (_, KindTag::Delay { ticks, offset }) => {
                     let offset = usize::from(offset);
                     let len = usize::from(ticks);
                     let head = usize::from(data.delay_head[i]);
@@ -848,11 +841,11 @@ impl Runtime {
                         values,
                     });
                 }
-                crate::foundation::KnotKind::OnStart => entries.push(RuntimeStateEntry::OnStart {
+                (KnotKind::OnStart, _) => entries.push(RuntimeStateEntry::OnStart {
                     knot: name.clone(),
                     completed: data.on_start_done[i],
                 }),
-                crate::foundation::KnotKind::Random { .. } => {
+                (KnotKind::Random { .. }, _) => {
                     #[cfg(feature = "signal-f32")]
                     let last_sample = f32::from_bits(data.counter[i] as u32);
                     #[cfg(feature = "signal-i32")]
@@ -863,12 +856,12 @@ impl Runtime {
                         stream_is_opaque: true,
                     });
                 }
-                crate::foundation::KnotKind::RisingFromZero
-                | crate::foundation::KnotKind::FallingToZero
-                | crate::foundation::KnotKind::Change => entries.push(RuntimeStateEntry::Edge {
-                    knot: name.clone(),
-                    previous: data.prev_in[i],
-                }),
+                (KnotKind::RisingFromZero | KnotKind::FallingToZero | KnotKind::Change, _) => {
+                    entries.push(RuntimeStateEntry::Edge {
+                        knot: name.clone(),
+                        previous: data.prev_in[i],
+                    })
+                }
                 _ => {}
             }
         }

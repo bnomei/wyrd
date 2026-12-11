@@ -622,6 +622,28 @@ fn pattern_rejects_export_of_internally_connected_input() {
 }
 
 #[test]
+fn isolated_knots_warn_only_above_the_soft_limit() {
+    let weave = Weave::try_from(def(
+        vec![
+            knot("a", KnotKind::constant_bool(true)),
+            knot("b", KnotKind::constant_bool(false)),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let mut budget = Budget {
+        soft_knots: 2,
+        ..Budget::default()
+    };
+    assert!(validate_report(&weave, &budget).unwrap().ok());
+    budget.soft_knots = 1;
+    assert_eq!(
+        validate_report(&weave, &budget).unwrap().warnings,
+        [BudgetWarning::SoftKnots { count: 2, soft: 1 }]
+    );
+}
+
+#[test]
 fn budgets_are_separate_from_structural_validation() {
     let weave = Weave::try_from(def(
         vec![

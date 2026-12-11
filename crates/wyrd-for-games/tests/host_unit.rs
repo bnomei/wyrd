@@ -116,10 +116,15 @@ fn host_command_variants_constructible() {
     let constant = b
         .knot("constant", KnotKind::constant(ONE, SignalDomain::Bool))
         .unwrap();
+    // Hosts may build endpoint names in buffers larger than the final spelling.
+    let mut path = String::with_capacity(64);
+    path.push_str("out");
+    let mut name = String::with_capacity(64);
+    name.push_str("emit");
     let out = b
-        .knot("out", KnotKind::signal_out("out", SignalDomain::Bool))
+        .knot("out", KnotKind::signal_out(path, SignalDomain::Bool))
         .unwrap();
-    let emit = b.knot("emit", KnotKind::emit_command("emit")).unwrap();
+    let emit = b.knot("emit", KnotKind::emit_command(name)).unwrap();
     let from = b.output(&constant, "out").unwrap();
     let to = b.input(&out, "in").unwrap();
     b.connect(from, to).unwrap();
@@ -137,6 +142,7 @@ fn host_command_variants_constructible() {
         cmd: rt.outbox().emits()[0].cmd,
         payload: ZERO,
     };
+    assert_eq!(rt.cmd_name(rt.outbox().emits()[0].cmd), Ok("emit"));
     let _ = format!("{s:?}{e:?}");
 }
 

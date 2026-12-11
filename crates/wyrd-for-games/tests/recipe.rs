@@ -164,6 +164,7 @@ fn manifest_orders_duplicate_host_names_by_knot_id() {
         id: "recipe-manifest-order";
         knots {
             source = KnotKind::signal_in(SignalDomain::Bool);
+            other = KnotKind::signal_in(SignalDomain::Level);
             output_z = KnotKind::signal_out("z", SignalDomain::Bool);
             output_a_late = KnotKind::signal_out("a", SignalDomain::Bool);
             output_a_early = KnotKind::signal_out("a", SignalDomain::Bool);
@@ -183,6 +184,8 @@ fn manifest_orders_duplicate_host_names_by_knot_id() {
     .unwrap();
     let manifest = RecipeManifest::from_weave(&weave);
 
+    assert_eq!(manifest.signal_inputs[0].knot, "other");
+    assert_eq!(manifest.signal_inputs[1].knot, "source");
     assert_eq!(
         manifest
             .signal_outputs
