@@ -1,0 +1,11 @@
+error: no rules expected `inn`
+  --> tests/ui/weave_misspelled_export.rs:14:33
+   |
+14 |             source.out -> timer.inn("start");
+   |                                 ^^^ no rules expected this token in macro call
+   |
+note: while trying to match keyword `in`
+  --> src/authoring/macros.rs
+   |
+   |     ($builder:ident; $from:ident [] $from_port:ident -> $to:ident [$to_export:expr] in) => {
+   |                                                                                     ^^

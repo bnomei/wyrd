@@ -3,7 +3,8 @@
 //! Definition validation (`validate_def`) enforces ids, ports, fan-in, required
 //! connections, numeric path match, and acyclicity. Post-validation budget
 //! checks (`validate` / `validate_report`) enforce hard limits and collect soft
-//! warnings for tooling. Runtime bind re-runs budget validation with bind opts.
+//! warnings for tooling. Bind uses the same budget walk and keeps its topological
+//! order and resolved endpoints for compilation.
 
 use core::fmt;
 
@@ -193,15 +194,7 @@ fn validate_budget<const KEEP_ORDER: bool>(
     budget_limit("threads", threads.len(), budget.max_threads as usize, None)?;
 
     if threads.is_empty() {
-        // Every knot is a root. The normal ready stack visits them in reverse order.
-        for knot in knots.iter().rev() {
-            budget_limit(
-                "delay path sum",
-                delay_ticks(&knot.kind) as usize,
-                budget.max_delay_path_sum as usize,
-                Some(&knot.id),
-            )?;
-        }
+        // Every knot is a root, and none is a Delay because its input must be wired.
         if let Some(warnings) = warnings {
             if knots.len() > budget.soft_knots as usize {
                 warnings.push(BudgetWarning::SoftKnots {
@@ -212,6 +205,7 @@ fn validate_budget<const KEEP_ORDER: bool>(
         }
         return Ok(CompileWalk {
             topo: if KEEP_ORDER {
+                // The normal ready stack visits roots in reverse order.
                 (0..knots.len() as u16)
                     .rev()
                     .map(KnotId::from_raw)

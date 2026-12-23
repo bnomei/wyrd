@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "wyrd-for-games"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "divan",
  "libm",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "wyrd-for-games-bevy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bevy",
  "divan",

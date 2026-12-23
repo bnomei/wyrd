@@ -7,5 +7,5 @@ error: no rules expected `[`
 note: while trying to match `.`
   --> src/authoring/macros.rs
    |
-   |         $from:ident . out($from_export:expr) ->
-   |                     ^
+   |         $( $from:ident . $from_port:ident -> $to:ident . $to_port:ident; )*
+   |                        ^

@@ -1,9 +1,10 @@
-//! Bind-time dispatch tags for hot loom eval (no String clones per tick).
+//! Specialize knot operations at bind time using their wiring and numeric mode.
 //!
-//! Derived from [`KnotKind`] at bind, then patched with wiring facts (emit
-//! enable, Random min/max ports, Calc Div-by-Constant). Map/Digitize precompute
-//! spans so settle does not re-derive scales every tick.
+//! Tags capture which optional inputs are wired and how to scale Map and
+//! Digitize values. Constants, SignalIn and OnStart bypass dispatch entirely.
 
+#[cfg(feature = "signal-i32")]
+use crate::foundation::signal::div_u64;
 use crate::foundation::{
     CalcOp, CompareOp, FlagPriority, KnotKind, Signal, SignalDomain, TimerMode,
 };
@@ -11,9 +12,9 @@ use crate::foundation::{
 /// Exact i32 affine-map execution plan built once at bind.
 ///
 /// The input and output spans are reduced by their greatest common divisor before
-/// settle. Both remaining factors fit in `u32`, so their per-tick product fits
-/// in `u64` even for full-domain maps. That avoids `i128` helpers on 32-bit
-/// constrained targets while retaining truncation-toward-zero for descending
+/// settle. Offsets, spans and both remaining factors fit in `u32`, so their per-tick
+/// product fits in `u64` even for full-domain maps. That avoids `i128` helpers on
+/// 32-bit constrained targets while retaining truncation-toward-zero for descending
 /// output ranges.
 #[cfg(feature = "signal-i32")]
 #[derive(Clone, Copy, Debug)]
@@ -23,62 +24,62 @@ pub(crate) enum I32MapPlan {
     },
     Unit {
         in_min: Signal,
+        in_max: Signal,
         out_min: Signal,
-        den: u64,
         descending: bool,
     },
     Scale {
         in_min: Signal,
+        in_max: Signal,
         out_min: Signal,
-        den: u64,
-        multiplier: u64,
+        multiplier: u32,
         descending: bool,
     },
     Shift {
         in_min: Signal,
+        in_max: Signal,
         out_min: Signal,
-        den: u64,
-        multiplier: u64,
+        multiplier: u32,
         shift: u32,
         descending: bool,
     },
     Divide {
         in_min: Signal,
+        in_max: Signal,
         out_min: Signal,
-        den: u64,
-        multiplier: u64,
-        divisor: u64,
-        descending: bool,
+        out_max: Signal,
+        multiplier: u32,
+        divisor: u32,
     },
 }
 
 #[cfg(feature = "signal-i32")]
 impl I32MapPlan {
     fn from_ranges(in_min: Signal, in_max: Signal, out_min: Signal, out_max: Signal) -> Self {
-        let den = ((in_max as i64) - (in_min as i64)) as u64;
-        let span = (out_max as i64) - (out_min as i64);
+        let den = in_max.abs_diff(in_min);
+        let span = out_max.abs_diff(out_min);
         if den == 0 || span == 0 {
             return Self::Constant { out_min };
         }
 
-        let descending = span < 0;
-        let gcd = gcd_u64(den, span.unsigned_abs());
-        let multiplier = span.unsigned_abs() / gcd;
+        let descending = out_max < out_min;
+        let gcd = gcd_u32(den, span);
+        let multiplier = span / gcd;
         let divisor = den / gcd;
 
         if divisor == 1 {
             if multiplier == 1 {
                 Self::Unit {
                     in_min,
+                    in_max,
                     out_min,
-                    den,
                     descending,
                 }
             } else {
                 Self::Scale {
                     in_min,
+                    in_max,
                     out_min,
-                    den,
                     multiplier,
                     descending,
                 }
@@ -86,8 +87,8 @@ impl I32MapPlan {
         } else if divisor.is_power_of_two() {
             Self::Shift {
                 in_min,
+                in_max,
                 out_min,
-                den,
                 multiplier,
                 shift: divisor.trailing_zeros(),
                 descending,
@@ -95,11 +96,11 @@ impl I32MapPlan {
         } else {
             Self::Divide {
                 in_min,
+                in_max,
                 out_min,
-                den,
+                out_max,
                 multiplier,
                 divisor,
-                descending,
             }
         }
     }
@@ -110,69 +111,108 @@ impl I32MapPlan {
             Self::Constant { out_min } => out_min,
             Self::Unit {
                 in_min,
+                in_max,
                 out_min,
-                den,
                 descending,
-            } => finish_i32_map(out_min, map_offset(input, in_min, den), descending),
+            } => offset_from(out_min, input_offset(input, in_min, in_max), descending),
             Self::Scale {
                 in_min,
+                in_max,
                 out_min,
-                den,
                 multiplier,
                 descending,
-            } => finish_i32_map(
+            } => offset_from(
                 out_min,
-                map_offset(input, in_min, den) * multiplier,
+                input_offset(input, in_min, in_max) * multiplier,
                 descending,
             ),
             Self::Shift {
                 in_min,
+                in_max,
                 out_min,
-                den,
                 multiplier,
                 shift,
                 descending,
-            } => finish_i32_map(
-                out_min,
-                (map_offset(input, in_min, den) * multiplier) >> shift,
-                descending,
-            ),
+            } => {
+                let product =
+                    u64::from(input_offset(input, in_min, in_max)) * u64::from(multiplier);
+                offset_from(out_min, (product >> shift) as u32, descending)
+            }
             Self::Divide {
                 in_min,
+                in_max,
                 out_min,
-                den,
+                out_max,
                 multiplier,
                 divisor,
-                descending,
-            } => finish_i32_map(
-                out_min,
-                map_offset(input, in_min, den) * multiplier / divisor,
-                descending,
-            ),
+            } => {
+                // Inputs often rest at an end of the range, where the output is authored.
+                if input <= in_min {
+                    return out_min;
+                }
+                if input >= in_max {
+                    return out_max;
+                }
+                let product = u64::from(input.abs_diff(in_min)) * u64::from(multiplier);
+                let offset = div_u64(product, u64::from(divisor)) as u32;
+                offset_from(out_min, offset, out_max < out_min)
+            }
         }
     }
 }
 
+/// Exact i32 quantizer. Bind collapses ranges that always yield `out_min` to a single point.
 #[cfg(feature = "signal-i32")]
-#[inline]
-fn map_offset(input: Signal, in_min: Signal, den: u64) -> u64 {
-    ((input as i64) - (in_min as i64)).clamp(0, den as i64) as u64
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct I32DigitizePlan {
+    in_min: Signal,
+    in_max: Signal,
+    out_min: Signal,
+    out_max: Signal,
+    steps: u16,
 }
 
 #[cfg(feature = "signal-i32")]
+impl I32DigitizePlan {
+    #[inline]
+    pub(crate) fn digitize(self, input: Signal) -> Signal {
+        // Inputs often rest at an end of the range, where the output is authored.
+        if input <= self.in_min {
+            return self.out_min;
+        }
+        if input >= self.in_max {
+            return self.out_max;
+        }
+        let steps = u64::from(self.steps);
+        let den = u64::from(self.in_max.abs_diff(self.in_min));
+        // Below `in_max` the bin is at most `steps - 1`.
+        let bin = div_u64(u64::from(input.abs_diff(self.in_min)) * steps, den);
+        let span = u64::from(self.out_max.abs_diff(self.out_min));
+        let offset = div_u64(bin * span, steps - 1) as u32;
+        offset_from(self.out_min, offset, self.out_max < self.out_min)
+    }
+}
+
+/// Distance of `input` above `in_min` after clamping it to the input range.
+#[cfg(feature = "signal-i32")]
 #[inline]
-fn finish_i32_map(out_min: Signal, magnitude: u64, descending: bool) -> Signal {
-    let mapped = if descending {
-        (out_min as i64) - (magnitude as i64)
+fn input_offset(input: Signal, in_min: Signal, in_max: Signal) -> u32 {
+    input.min(in_max).max(in_min).abs_diff(in_min)
+}
+
+/// `offset` never exceeds the output span, so the wrapped sum is the exact output.
+#[cfg(feature = "signal-i32")]
+#[inline]
+fn offset_from(out_min: Signal, offset: u32, descending: bool) -> Signal {
+    if descending {
+        out_min.wrapping_sub(offset as i32)
     } else {
-        (out_min as i64) + (magnitude as i64)
-    };
-    debug_assert!((i32::MIN as i64..=i32::MAX as i64).contains(&mapped));
-    mapped as i32
+        out_min.wrapping_add(offset as i32)
+    }
 }
 
 #[cfg(feature = "signal-i32")]
-fn gcd_u64(mut lhs: u64, mut rhs: u64) -> u64 {
+fn gcd_u32(mut lhs: u32, mut rhs: u32) -> u32 {
     while rhs != 0 {
         let remainder = lhs % rhs;
         lhs = rhs;
@@ -182,9 +222,12 @@ fn gcd_u64(mut lhs: u64, mut rhs: u64) -> u64 {
 }
 
 /// Copyable dispatch tag — built once at bind.
+///
+/// `repr(u8)` keeps the discriminant in its own byte. Folded into a field's niche, it
+/// would cost loom five more instructions per knot on Cortex-M7.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum KindTag {
-    Sense,
     Not,
     And {
         arity: u8,
@@ -239,6 +282,7 @@ pub(crate) enum KindTag {
     },
     /// Linear map with bind-time arithmetic plan.
     Map {
+        #[cfg(feature = "signal-f32")]
         domain: SignalDomain,
         #[cfg(feature = "signal-f32")]
         degenerate: bool,
@@ -258,23 +302,26 @@ pub(crate) enum KindTag {
     Select,
     /// Precomputed at bind so loom does not re-derive spans/scales each tick.
     Digitize {
+        #[cfg(feature = "signal-f32")]
         domain: SignalDomain,
+        #[cfg(feature = "signal-f32")]
         /// True when steps≤1 or zero in-span → always `out_min`.
         degenerate: bool,
+        #[cfg(feature = "signal-f32")]
         in_min: Signal,
+        #[cfg(feature = "signal-f32")]
         out_min: Signal,
-        /// f32: `steps/(in_max-in_min)` for bin index; i32: unused (use `den`).
+        #[cfg(feature = "signal-f32")]
+        /// `steps/(in_max-in_min)` for the bin index.
         bin_scale: Signal,
-        /// f32: `(out_max-out_min)/(steps-1)`; i32: unused (use `out_span`/`last`).
+        #[cfg(feature = "signal-f32")]
+        /// `(out_max-out_min)/(steps-1)`.
         out_scale: Signal,
-        /// f32: `last as f32` for clamp; i32: unused.
+        #[cfg(feature = "signal-f32")]
+        /// Highest bin.
         last_f: Signal,
-        steps: u16,
-        last: u16,
         #[cfg(feature = "signal-i32")]
-        den: i64,
-        #[cfg(feature = "signal-i32")]
-        out_span: i64,
+        plan: I32DigitizePlan,
     },
     Threshold {
         high: Signal,
@@ -309,17 +356,19 @@ pub(crate) enum KindTag {
         max: Signal,
     },
     SignalOut,
-    /// `enable_wired` set at bind from inbound CSR (not from KnotKind alone).
+    /// An unwired enable means always enabled, even though its port holds zero.
     EmitCommand {
         enable_wired: bool,
     },
 }
 
 impl KindTag {
-    pub(crate) fn from_kind(k: &KnotKind) -> Self {
-        match k {
+    /// `None` for Constant, SignalIn and OnStart, which are seeded instead of evaluated.
+    /// `wired` reports whether an input slot has a thread.
+    pub(crate) fn from_kind(k: &KnotKind, wired: impl Fn(u8) -> bool) -> Option<Self> {
+        Some(match k {
             KnotKind::Constant { .. } | KnotKind::SignalIn { .. } | KnotKind::OnStart => {
-                KindTag::Sense
+                return None;
             }
             KnotKind::Not => KindTag::Not,
             KnotKind::And { arity } => KindTag::And { arity: *arity },
@@ -392,13 +441,13 @@ impl KindTag {
             } => match domain {
                 SignalDomain::Count => KindTag::RandomCount {
                     require_gate: *require_gate,
-                    min_wired: false,
-                    max_wired: false,
+                    min_wired: wired(0),
+                    max_wired: wired(1),
                 },
                 _ => KindTag::RandomLevel {
                     require_gate: *require_gate,
-                    min_wired: false,
-                    max_wired: false,
+                    min_wired: wired(0),
+                    max_wired: wired(1),
                 },
             },
             KnotKind::Sqrt { domain } => match domain {
@@ -423,25 +472,9 @@ impl KindTag {
             },
             KnotKind::SignalOut { .. } => KindTag::SignalOut,
             KnotKind::EmitCommand { .. } => KindTag::EmitCommand {
-                enable_wired: false,
+                enable_wired: wired(1),
             },
-        }
-    }
-
-    pub(crate) fn with_random_wiring(self, min_wired: bool, max_wired: bool) -> Self {
-        match self {
-            KindTag::RandomLevel { require_gate, .. } => KindTag::RandomLevel {
-                require_gate,
-                min_wired,
-                max_wired,
-            },
-            KindTag::RandomCount { require_gate, .. } => KindTag::RandomCount {
-                require_gate,
-                min_wired,
-                max_wired,
-            },
-            other => other,
-        }
+        })
     }
 
     pub(crate) fn calc_div_const(domain: SignalDomain, divisor: Signal) -> Self {
@@ -449,11 +482,6 @@ impl KindTag {
             SignalDomain::Count => KindTag::CalcDivCountConst { divisor },
             _ => KindTag::CalcDivLevelConst { divisor },
         }
-    }
-
-    #[inline]
-    pub(crate) fn is_sense(self) -> bool {
-        matches!(self, KindTag::Sense)
     }
 
     pub(crate) fn map_precomputed(
@@ -478,8 +506,8 @@ impl KindTag {
         }
         #[cfg(feature = "signal-i32")]
         {
+            let _ = domain;
             KindTag::Map {
-                domain,
                 plan: I32MapPlan::from_ranges(in_min, in_max, out_min, out_max),
             }
         }
@@ -493,10 +521,10 @@ impl KindTag {
         out_min: Signal,
         out_max: Signal,
     ) -> Self {
-        let steps = steps.max(1);
-        let last = steps.saturating_sub(1);
         #[cfg(feature = "signal-f32")]
         {
+            let steps = steps.max(1);
+            let last = steps.saturating_sub(1);
             let span_in = in_max - in_min;
             let degenerate = steps <= 1 || libm::fabsf(span_in) < f32::EPSILON;
             let bin_scale = if degenerate {
@@ -517,27 +545,24 @@ impl KindTag {
                 bin_scale,
                 out_scale,
                 last_f: last as f32,
-                steps,
-                last,
             }
         }
         #[cfg(feature = "signal-i32")]
         {
-            let den = (in_max as i64) - (in_min as i64);
-            let out_span = (out_max as i64) - (out_min as i64);
-            let degenerate = steps <= 1 || den == 0;
+            let _ = domain;
+            let (in_max, out_max) = if steps <= 1 || in_min == in_max {
+                (in_min, out_min)
+            } else {
+                (in_max, out_max)
+            };
             KindTag::Digitize {
-                domain,
-                degenerate,
-                in_min,
-                out_min,
-                bin_scale: 0,
-                out_scale: 0,
-                last_f: 0,
-                steps,
-                last,
-                den,
-                out_span,
+                plan: I32DigitizePlan {
+                    in_min,
+                    in_max,
+                    out_min,
+                    out_max,
+                    steps,
+                },
             }
         }
     }
@@ -549,14 +574,13 @@ mod tests {
     use crate::foundation::{KnotKind, SignalDomain};
 
     #[test]
-    fn defensive_identity_conversion_and_non_random_wiring_are_preserved() {
+    fn defensive_identity_conversion_is_preserved() {
         assert!(matches!(
-            KindTag::from_kind(&KnotKind::convert(SignalDomain::Level, SignalDomain::Level)),
-            KindTag::ConvertIdentity
-        ));
-        assert!(matches!(
-            KindTag::Not.with_random_wiring(true, true),
-            KindTag::Not
+            KindTag::from_kind(
+                &KnotKind::convert(SignalDomain::Level, SignalDomain::Level),
+                |_| false
+            ),
+            Some(KindTag::ConvertIdentity)
         ));
     }
 }

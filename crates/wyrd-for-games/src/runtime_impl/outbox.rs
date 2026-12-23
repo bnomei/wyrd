@@ -6,11 +6,10 @@
 
 use crate::foundation::{Signal, SignalDomain, ONE, ZERO};
 
-use crate::runtime_impl::bind::Runtime;
 use crate::runtime_impl::error::HandleError;
 use crate::runtime_impl::handles::{CmdId, HostPathId, SenseId};
 
-/// One `SignalOut` level written during the last loom.
+/// One `SignalOut` level appended by a settle pass this frame.
 #[derive(Copy, Clone, Debug)]
 pub struct SignalOutSample {
     /// Dense id for the `SignalOut` host path (resolve once after bind).
@@ -19,8 +18,7 @@ pub struct SignalOutSample {
     pub value: Signal,
 }
 
-/// One `EmitCommand` entry written since the last [`Runtime::begin_frame`]
-/// (subject to the per-frame emit cap).
+/// One `EmitCommand` entry retained under the frame's emit cap.
 #[derive(Copy, Clone, Debug)]
 pub struct Emit {
     /// Dense id for the interned `EmitCommand` name.
@@ -31,9 +29,9 @@ pub struct Emit {
 
 /// Borrowed view of this frame's acts and dropped-emit telemetry after loom.
 ///
-/// Retained emits stay in loom write order. [`Self::dropped_emits`] reports
-/// how many later emits the configured cap rejected; both are reset by the
-/// next [`Runtime::begin_frame`].
+/// Each settle appends samples and commands in evaluation order. The next
+/// [`Runtime::begin_frame`](crate::Runtime::begin_frame) clears both lists
+/// and resets [`Self::dropped_emits`].
 pub struct Outbox<'a> {
     pub(crate) signals: &'a [SignalOutSample],
     pub(crate) emits: &'a [Emit],
@@ -46,15 +44,14 @@ impl Outbox<'_> {
         self.signals
     }
 
-    /// EmitCommand entries in loom write order (capped at bind).
+    /// EmitCommand entries in evaluation order, up to the frame limit set at bind.
     pub fn emits(&self) -> &[Emit] {
         self.emits
     }
 
     /// Number of emits rejected by the configured cap in this frame.
     ///
-    /// The count saturates at [`usize::MAX`] and resets on
-    /// [`Runtime::begin_frame`].
+    /// The count saturates at [`usize::MAX`].
     pub fn dropped_emits(&self) -> usize {
         self.dropped_emits
     }
@@ -62,29 +59,33 @@ impl Outbox<'_> {
 
 /// Mutable host handle for writing dense sense values before loom.
 pub struct PortWriter<'a> {
-    pub(crate) rt: &'a mut Runtime,
+    pub(crate) owner: usize,
+    pub(crate) sense_domains: &'a [Option<SignalDomain>],
+    pub(crate) sense_values: &'a mut [Signal],
 }
 
 impl PortWriter<'_> {
-    /// Write a host sense by dense id (must be a `SignalIn` knot).
+    /// Set the value a `SignalIn` will supply on each settle until overwritten.
     ///
     /// # Errors
     ///
-    /// Returns [`HandleError::InvalidSense`] if the id is out of range or not a sense.
+    /// Returns [`HandleError::ForeignRuntime`] for another runtime's handle,
+    /// [`HandleError::InvalidSense`] for a missing or non-sense knot, or
+    /// [`HandleError::DomainValue`] for a value outside the sense's domain.
+    /// A rejected write leaves the previous value in place.
     #[inline]
     pub fn set_sense(&mut self, id: SenseId, value: Signal) -> Result<(), HandleError> {
-        if id.owner != self.rt.owner {
+        if id.owner != self.owner {
             return Err(HandleError::ForeignRuntime { handle: "sense" });
         }
         let i = usize::from(id.index);
-        let domain = match self.rt.plan.knots.get(i).map(|k| &k.kind) {
-            Some(crate::foundation::KnotKind::SignalIn { domain }) => *domain,
-            _ => return Err(HandleError::InvalidSense { sense: id }),
+        let Some(&Some(domain)) = self.sense_domains.get(i) else {
+            return Err(HandleError::InvalidSense { sense: id });
         };
         if !domain_value_is_valid(domain, value) {
             return Err(HandleError::DomainValue { sense: id, domain });
         }
-        self.rt.sense_values[i] = value;
+        self.sense_values[i] = value;
         Ok(())
     }
 }

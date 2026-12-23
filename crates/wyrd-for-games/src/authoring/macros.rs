@@ -1,8 +1,7 @@
-//! Authoring macros: [`pattern!`](crate::pattern), [`weave!`](crate::weave),
-//! and hidden expand helpers.
-//!
-//! The public surface lowers declarative definitions into the existing validated
-//! authoring types while retaining compile-time binding names.
+//! [`pattern!`](crate::pattern) and [`weave!`](crate::weave) turn declarations into
+//! validated graphs. Rust resolves binding names; the builder checks port names
+//! and wiring. Thread lists expand by repetition so their length does not consume
+//! the caller's macro recursion budget.
 
 /// Builds and validates a reusable [`Pattern`](crate::Pattern).
 ///
@@ -289,13 +288,13 @@ macro_rules! __weave_expand {
             let mut __builder = $crate::WeaveBuilder::new($id)?;
             $( __builder.set_numeric($numeric)?; )?
             $(
-                let $knot = __builder.knot(
+                let $knot = $crate::__weave_try!(__builder.knot(
                     $crate::__weave_author_id!($knot $(as $alias)?),
                     $kind,
-                )?;
+                ));
             )*
             $(
-                let $pattern_binding = __builder.include($instance_id, $pattern)?;
+                let $pattern_binding = $crate::__weave_try!(__builder.include($instance_id, $pattern));
             )*
             $crate::__weave_threads!(__builder; $($threads)*);
             Ok(__builder.build()?)
@@ -319,49 +318,73 @@ macro_rules! __weave_author_id {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __weave_threads {
-    ($builder:ident;) => {};
-
+    // Plain threads become data for one call, so each adds no control flow to compile.
     ($builder:ident;
-        $from:ident . out($from_export:expr) ->
-        $to:ident . in($to_export:expr);
-        $($rest:tt)*
+        $( $from:ident . $from_port:ident -> $to:ident . $to_port:ident; )*
     ) => {
-        let __from = $from.output($from_export)?;
-        let __to = $to.input($to_export)?;
-        $builder.connect(__from, __to)?;
-        $crate::__weave_threads!($builder; $($rest)*);
+        $crate::__weave_try!($builder.__threads(&[
+            $( (
+                &$from,
+                ::core::stringify!($from_port),
+                &$to,
+                ::core::stringify!($to_port),
+            ), )*
+        ]));
     };
 
     ($builder:ident;
-        $from:ident . out($from_export:expr) ->
-        $to:ident . $to_port:ident;
-        $($rest:tt)*
+        $(
+            $from:ident . $from_port:tt $(($from_export:expr))? ->
+            $to:ident . $to_port:tt $(($to_export:expr))?;
+        )*
     ) => {
-        let __from = $from.output($from_export)?;
-        let __to = $builder.input(&$to, ::core::stringify!($to_port))?;
-        $builder.connect(__from, __to)?;
-        $crate::__weave_threads!($builder; $($rest)*);
+        $(
+            $crate::__weave_thread!($builder;
+                $from [$($from_export)?] $from_port -> $to [$($to_export)?] $to_port);
+        )*
+    };
+}
+
+/// Implementation detail for [`weave!`](crate::weave).
+///
+/// Brackets hold a pattern endpoint's export and are empty for a knot port. The port word
+/// comes last and arrives as a raw token, so rustc reports a misspelled `in` or `out` at
+/// that word instead of at the whole room.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __weave_thread {
+    ($builder:ident; $from:ident [$from_export:expr] out -> $to:ident [$to_export:expr] in) => {
+        let __from = $crate::__weave_try!($from.output($from_export));
+        let __to = $crate::__weave_try!($to.input($to_export));
+        $crate::__weave_try!($builder.connect(__from, __to));
     };
 
-    ($builder:ident;
-        $from:ident . $from_port:ident ->
-        $to:ident . in($to_export:expr);
-        $($rest:tt)*
-    ) => {
-        let __from = $builder.output(&$from, ::core::stringify!($from_port))?;
-        let __to = $to.input($to_export)?;
-        $builder.connect(__from, __to)?;
-        $crate::__weave_threads!($builder; $($rest)*);
+    ($builder:ident; $from:ident [$from_export:expr] out -> $to:ident [] $to_port:ident) => {
+        let __from = $crate::__weave_try!($from.output($from_export));
+        let __to = $crate::__weave_try!($builder.input(&$to, ::core::stringify!($to_port)));
+        $crate::__weave_try!($builder.connect(__from, __to));
     };
 
-    ($builder:ident;
-        $from:ident . $from_port:ident ->
-        $to:ident . $to_port:ident;
-        $($rest:tt)*
-    ) => {
-        let __from = $builder.output(&$from, ::core::stringify!($from_port))?;
-        let __to = $builder.input(&$to, ::core::stringify!($to_port))?;
-        $builder.connect(__from, __to)?;
-        $crate::__weave_threads!($builder; $($rest)*);
+    ($builder:ident; $from:ident [] $from_port:ident -> $to:ident [$to_export:expr] in) => {
+        let __from = $crate::__weave_try!($builder.output(&$from, ::core::stringify!($from_port)));
+        let __to = $crate::__weave_try!($to.input($to_export));
+        $crate::__weave_try!($builder.connect(__from, __to));
+    };
+
+    ($builder:ident; $from:ident [] $from_port:ident -> $to:ident [] $to_port:ident) => {
+        $crate::__weave_threads!($builder; $from . $from_port -> $to . $to_port;);
+    };
+}
+
+/// Implementation detail for [`weave!`](crate::weave): `?` without the error conversion,
+/// which costs more compile time per knot and thread than the match.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __weave_try {
+    ($result:expr) => {
+        match $result {
+            ::core::result::Result::Ok(__value) => __value,
+            ::core::result::Result::Err(__error) => return ::core::result::Result::Err(__error),
+        }
     };
 }

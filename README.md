@@ -11,7 +11,7 @@ Wyrd is a Rust library for composing game behavior as validated signal graphs. Y
 `Weave`, bind it once into dense runtime state, sample host inputs, settle the graph, and apply
 its outputs back to your game.
 
-**Status:** Wyrd 0.6 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
+**Status:** Wyrd 0.7 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
 feature matrix, public Rustdoc, and package manifest; the publish workflow creates and cross-checks
 the exact package artifacts. Minor 0.x releases may make breaking public-API
 changes; patch releases preserve the public Rust API unless the changelog calls out a required
@@ -79,7 +79,7 @@ This writes the following dependency entry:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.6.0" }
+wyrd = { package = "wyrd-for-games", version = "0.7.0" }
 ```
 
 To verify a checkout with a small end-to-end test:
@@ -223,8 +223,8 @@ Add both published packages under their library target names:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.6.0" }
-wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.6.0" }
+wyrd = { package = "wyrd-for-games", version = "0.7.0" }
+wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.7.0" }
 ```
 
 Use the adapter through `wyrd_bevy` alongside the engine-neutral `wyrd` API.
@@ -310,7 +310,7 @@ path and the allocator supplied by the host application:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.6.0", default-features = false, features = ["alloc", "signal-i32"] }
+wyrd = { package = "wyrd-for-games", version = "0.7.0", default-features = false, features = ["alloc", "signal-i32"] }
 ```
 
 Bind a Weave when loading a room or scene, resolve its dense sense/path handles
@@ -322,6 +322,29 @@ Use the Playdate Rust toolchain's device build (for example,
 to validate a consuming game. The simulator is useful for iteration, but profile
 representative Map/Sqrt-heavy Weaves on physical hardware before making a frame-time
 claim.
+
+## Performance
+
+Wyrd 0.7.0 took **28% less time with f32 and 33% less with Q16** to sample inputs,
+settle the shrine chamber and apply its outputs. The table shows the change in elapsed
+time from `v0.6.0` for the same workloads. Lower is better.
+
+| Work per iteration | f32 | Q16 |
+|---|---:|---:|
+| Shrine chamber, one host tick | −28% | −33% |
+| 32 parallel three-tick delays, one frame | −27% | −26% |
+| 64 parallel square roots, one frame | −30% | −29% |
+| 64 checked sense writes, no settle | −12% | −43% |
+| One checked sense write, no settle | +19% | +23% |
+
+The last two rows include acquiring a `PortWriter`. Reuse one writer for a batch of
+inputs. The single-write cost matters most when a host acquires a writer for each input.
+
+These are median time changes across 24 paired Divan runs per row and signal mode,
+alternating versions on two pinned x86-64 Intel Xeon CPUs with Rust 1.97.1 and release
+LTO. They exclude rendering and graph construction. See the [0.7.0 changelog](CHANGELOG.md#070---2026-12-23)
+for the benchmark commands and the [performance model](docs/concepts/performance-model.md)
+for guidance on profiling your own graph.
 
 ## Validate changes
 

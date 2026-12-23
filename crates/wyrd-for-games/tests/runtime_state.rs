@@ -1,8 +1,8 @@
 //! Runtime snapshot continuation and compatibility contracts.
 
 use wyrd::{
-    BindOpts, CompileOpts, CompiledWeave, HostTime, KnotKind, RestoreError, Runtime, RuntimePreset,
-    RuntimePresetEntry, Signal, SignalDomain, Weave, ONE, ZERO,
+    BindOpts, CompileOpts, CompiledWeave, FlagPriority, HostTime, KnotKind, PortSlot, RestoreError,
+    Runtime, RuntimePreset, RuntimePresetEntry, Signal, SignalDomain, Weave, ONE, ZERO,
 };
 
 fn weave(id: &str) -> Weave {
@@ -280,6 +280,45 @@ fn restore_continues_stateful_graph_exactly() {
         tick(&mut restored, tick_number, value);
         assert_eq!(outbox_values(&restored), outbox_values(&uninterrupted));
     }
+}
+
+#[test]
+fn loom_restores_constants_and_unwired_inputs_after_outside_writes() {
+    let graph = wyrd::weave! {
+        id: "outside-writes";
+        knots {
+            power = KnotKind::constant(ONE, SignalDomain::Bool);
+            latch = KnotKind::flag(FlagPriority::ResetWins, false);
+            lit = KnotKind::signal_out("lit", SignalDomain::Bool);
+            open = KnotKind::signal_out("open", SignalDomain::Bool);
+        }
+        threads {
+            power.out -> lit.in; power.out -> latch.set; latch.out -> open.in;
+        }
+    }
+    .unwrap();
+    let mut runtime = Runtime::bind(graph, BindOpts::default()).unwrap();
+    let settle = |runtime: &mut Runtime, tick| {
+        runtime.begin_frame(HostTime { tick });
+        runtime.loom();
+        outbox_values(runtime).0
+    };
+    assert_eq!(settle(&mut runtime, 0), [ONE, ONE]);
+
+    let power = runtime.knot_id("power").unwrap();
+    let latch = runtime.knot_id("latch").unwrap();
+    let reset = PortSlot::new(1);
+    runtime
+        .set_port_checked(power, PortSlot::new(0), ZERO)
+        .unwrap();
+    runtime.set_port_checked(latch, reset, ONE).unwrap();
+    let written = runtime.snapshot();
+    assert_eq!(settle(&mut runtime, 1), [ONE, ONE]);
+
+    // The checkpoint carries the written ports into a runtime that had settled.
+    runtime.restore(&written).unwrap();
+    assert_eq!(runtime.get_port_checked(latch, reset), Ok(ONE));
+    assert_eq!(settle(&mut runtime, 2), [ONE, ONE]);
 }
 
 #[test]

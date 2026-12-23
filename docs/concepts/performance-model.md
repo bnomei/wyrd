@@ -14,9 +14,13 @@ the bound graph.
 Each later `Runtime::loom()` performs one deterministic pass over that bound DAG:
 
 ```text
-clear unwired inputs → seed constants / senses / OnStart → gather inbound values
+seed senses / OnStart → gather inbound values
 → evaluate topological order → append SignalOut and EmitCommand results
 ```
+
+The first pass zeroes unwired inputs and writes constant outputs. Later passes reuse those
+values unless `set_port_checked` or `restore` has written to port storage. In that case the
+next pass resets the fixed ports before any knot reads them.
 
 The per-tick work therefore grows with the active graph and its effects, rather than with string
 lookups or topology construction. It is a full settle, not a dirty-node incremental evaluator.

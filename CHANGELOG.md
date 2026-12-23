@@ -4,6 +4,39 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## 0.7.0 - 2026-12-23
+
+The core and Bevy adapter move to 0.7.0 together. Existing graphs and checkpoints need no
+conversion. The minimum Rust versions remain 1.75 for the core and 1.97.1 for Bevy.
+
+- `weave!` expands thread lists without one recursive macro call per thread. Large rooms
+  can use the default Rust recursion limit, including rooms with pattern exports. A misspelled
+  `in` or `out` now points to the offending word. Graph budgets still apply.
+- `Runtime::loom` walks compiled steps in evaluation order. Most steps copy inputs directly,
+  and constants and unwired inputs only need resetting after initialization, direct port
+  writes or checkpoint restores. Evaluation order and outbox behavior are unchanged.
+- Q16 division, Map and Digitize use narrower arithmetic when possible. Square roots avoid
+  division while preserving the integer floor result.
+- `PortWriter` checks sense domains in a compact table. Batches got faster, but acquiring
+  a writer for just one checked write took 19% longer in f32 and 23% longer in Q16.
+
+The [runtime benchmarks](README.md#performance) compare 0.7.0 with `v0.6.0`. The shrine
+tick took 28% less time in f32 and 33% less in Q16. To repeat the workloads on each version:
+
+```bash
+for mode in f32 i32; do
+  cargo bench --locked -p wyrd-for-games --bench runtime_foundation \
+    --no-default-features --features "std,signal-$mode" -- \
+    --timer os --threads 1 --sample-count 300 \
+    shrine_chamber_sample_loom_apply delay_parallel_rings_32 \
+    numeric_sqrt_nonperfect_parallel_64 sense_checked_writes
+done
+```
+
+For each pair, divide the 0.7.0 run median by the 0.6.0 run median, then subtract one.
+The table reports the median percentage change over 12 pairs on each of two pinned CPUs,
+alternating which version ran first. The delay row uses the three-tick case.
+
 ## 0.6.0 - 2026-12-11
 
 The Bevy adapter targets Bevy 0.20 (starting at 0.20.1) and requires Rust 1.97.1 or later. Games staying on Bevy 0.19 should use Wyrd 0.5. The engine-neutral crate still supports Rust 1.75.

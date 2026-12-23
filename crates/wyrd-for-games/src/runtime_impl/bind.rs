@@ -1,9 +1,8 @@
-//! Bind: turn a validated [`Weave`] into a dense, executable [`Runtime`].
+//! Compile a validated [`Weave`] into a plan shared by independent [`Runtime`]s.
 //!
-//! Interns host paths and command names, builds CSR inbound edges, topo order,
-//! kind-dispatch tags, delay rings, and sense seed lists so [`Runtime::loom`]
-//! allocates no topology after bind. Host resolves `sense_id` / `path_id` once
-//! at setup; the hot path uses only dense ids.
+//! Each evaluation step pairs a dispatch tag with direct input copies or a range
+//! of inbound edges. Steps follow topological order, while port rows and delay
+//! storage retain authored knot order for handles and checkpoints.
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 
@@ -17,17 +16,18 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::authoring::validate::{validate_compile_walk, CompileWalk};
 use crate::authoring::{Budget, Weave, WeaveDef};
 use crate::foundation::{
-    port_slot, ports_of, CalcOp, HostTime, KnotId, KnotKind, PortDir, PortSlot, Seed, Signal, ZERO,
+    port_slot, ports_of, CalcOp, HostTime, KnotId, KnotKind, PortDir, PortSlot, Seed, Signal,
+    SignalDomain, ZERO,
 };
 
 use crate::runtime_impl::error::{BindError, HandleError, RecipeEndpoint, RecipeResolveError};
 use crate::runtime_impl::handles::{CmdId, HostPathId, KnotHandle, SenseId};
+use crate::runtime_impl::kind_tag::KindTag;
 use crate::runtime_impl::outbox::{Emit, Outbox, PortWriter, SignalOutSample};
 
-/// Bind-time sense seed entry — only Sense knots, so loom need not scan all knots.
+/// Bind-time entry for a sense whose output can change between looms.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SenseSeed {
-    Constant { kid: KnotId, value: Signal },
     SignalIn { kid: KnotId },
     OnStart { kid: KnotId },
 }
@@ -107,16 +107,18 @@ pub(crate) struct CompiledPlan {
     pub(crate) name_to_id: BTreeMap<String, KnotId>,
     pub(crate) path_names: Vec<String>,
     pub(crate) cmd_names: Vec<String>,
-    /// One direct copy or edge range per dense knot, in place of CSR offsets.
-    pub(crate) inbound_rows: Vec<GatherRow>,
+    /// Edges grouped by destination; steps with three or more inputs refer to a range.
     pub(crate) inbound_edges: Vec<(KnotId, PortSlot, PortSlot)>,
-    /// Absolute indices of unwired input ports zeroed each loom.
+    /// Absolute indices of unwired input ports, which hold zero in every loom.
     pub(crate) clear_port_idx: Vec<u32>,
-    /// Topological evaluation order, excluding knots handled by `sense_seeds`.
-    pub(crate) topo: Vec<KnotId>,
-    /// Pre-specialized dispatch, including wiring-sensitive variants.
-    pub(crate) kind_tags: Vec<crate::runtime_impl::kind_tag::KindTag>,
-    /// Only Constant / SignalIn / OnStart, so loom need not scan every knot.
+    /// Constant knots and the value their output holds in every loom.
+    pub(crate) constants: Vec<(KnotId, Signal)>,
+    /// Topological evaluation order, excluding `constants` and `sense_seeds`.
+    pub(crate) steps: Vec<Step>,
+    /// Domain of each SignalIn by knot index; `None` for other kinds. Host writes check it
+    /// here instead of striding the much larger `knots` rows.
+    pub(crate) sense_domains: Vec<Option<SignalDomain>>,
+    /// Only SignalIn / OnStart, so loom need not scan every knot.
     pub(crate) sense_seeds: Vec<SenseSeed>,
 }
 
@@ -146,6 +148,9 @@ pub struct Runtime {
     pub(crate) dropped_emits: usize,
     pub(crate) tick: u64,
     pub(crate) phase: u8,
+    /// Set by every port write outside loom. The next loom then rewrites the unwired
+    /// inputs and constants, which no knot evaluation touches.
+    pub(crate) fixed_ports_dirty: bool,
     /// Deterministic xorshift state for Random knots (never zero).
     pub(crate) rng: u64,
     /// Copy of the plan fingerprint, preserving the existing const accessor.
@@ -154,7 +159,20 @@ pub struct Runtime {
 
 pub(crate) const MAX_PORTS: usize = 8;
 
-/// Low byte: destination slot for a unary copy, or RANGE plus edge count.
+/// Everything loom reads from the plan to settle one knot, so a frame walks one array.
+#[derive(Clone, Copy)]
+pub(crate) struct Step {
+    /// Up to two direct copies in slot order, or one edge range.
+    pub(crate) inputs: [GatherRow; 2],
+    /// Pre-specialized dispatch, including wiring-sensitive variants.
+    pub(crate) tag: KindTag,
+    pub(crate) kid: KnotId,
+    /// Interned host path or command; zero and unread for other kinds.
+    pub(crate) act: u16,
+}
+
+/// One knot's inputs. The low byte is zero for a lone copy into slot 0, PAIR plus a
+/// destination slot for each of two copies, or RANGE plus an edge count for the rest.
 /// Upper 24 bits: absolute source port (u16 knot × 8 + slot) or first edge
 /// (thread budget is u16). Both fit without narrowing the supported graph.
 #[derive(Clone, Copy)]
@@ -162,31 +180,51 @@ pub(crate) struct GatherRow(u32);
 
 impl GatherRow {
     const RANGE: u8 = 0x80;
+    const PAIR: u8 = 0x40;
 
-    fn new(start: usize, edges: &[(KnotId, PortSlot, PortSlot)]) -> Self {
-        let (address, op) = match edges {
-            [] => return Self(u32::from(Self::RANGE)),
-            &[(from, fs, ts)] => (usize::from(from) * MAX_PORTS + usize::from(fs), ts.get()),
-            _ => (start, Self::RANGE | edges.len().min(MAX_PORTS) as u8),
+    /// The second row is read only when the first is one of a pair.
+    pub(crate) fn inputs(start: usize, edges: &[(KnotId, PortSlot, PortSlot)]) -> [Self; 2] {
+        let copy = |&(from, fs, ts): &(KnotId, PortSlot, PortSlot), shape| {
+            Self::pack(
+                usize::from(from) * MAX_PORTS + usize::from(fs),
+                shape | ts.get(),
+            )
         };
+        match edges {
+            [edge] if edge.2 == PortSlot::new(0) => [copy(edge, 0); 2],
+            // Copying a lone input to another slot twice is cheaper than walking a range.
+            [edge] => [copy(edge, Self::PAIR); 2],
+            [a, b] => {
+                let (low, high) = if a.2 < b.2 { (a, b) } else { (b, a) };
+                [copy(low, Self::PAIR), copy(high, Self::PAIR)]
+            }
+            _ => [Self::pack(start, Self::RANGE | edges.len().min(MAX_PORTS) as u8); 2],
+        }
+    }
+
+    fn pack(address: usize, op: u8) -> Self {
         Self(((address as u32) << 8) | u32::from(op))
     }
 
-    pub(crate) fn is_empty(self) -> bool {
-        self.0 == u32::from(Self::RANGE)
+    pub(crate) fn is_only_slot_zero(self) -> bool {
+        self.0 as u8 == 0
     }
 
-    /// Unary source port or start of the general edge range.
+    pub(crate) fn is_pair(self) -> bool {
+        self.0 as u8 & Self::PAIR != 0
+    }
+
+    /// Source port of a copy or start of an edge range.
     pub(crate) fn address(self) -> usize {
         (self.0 >> 8) as usize
     }
 
-    pub(crate) fn unary_dest(self) -> Option<PortSlot> {
-        let op = self.0 as u8;
-        (op < Self::RANGE).then_some(PortSlot::new(op))
+    /// Destination slot of a copy. The mask drops the shape bits and proves the slot is in a row.
+    pub(crate) fn slot(self) -> usize {
+        self.0 as usize % MAX_PORTS
     }
 
-    /// Used only for a general (non-unary) row.
+    /// Edge count of a range.
     pub(crate) fn range_len(self) -> usize {
         usize::from(self.0 as u8 & !Self::RANGE)
     }
@@ -328,10 +366,7 @@ impl CompiledWeave {
     fn bind_validated(
         weave: Weave,
         opts: CompileOpts,
-        CompileWalk {
-            mut topo,
-            endpoints,
-        }: CompileWalk,
+        CompileWalk { topo, endpoints }: CompileWalk,
         mut path_names: Vec<String>,
         mut cmd_names: Vec<String>,
     ) -> Result<Self, BindError> {
@@ -453,25 +488,22 @@ impl CompiledWeave {
             inbound_edges[*cursor] = (from, fs, ts);
         }
 
-        let mut inbound_rows = Vec::with_capacity(n);
         let mut clear_port_idx = Vec::new();
         let mut act_signals = 0usize;
         let mut act_emits = 0usize;
         let mut delay_buffer_len = 0;
-        let mut kind_tags: Vec<crate::runtime_impl::kind_tag::KindTag> = knots
-            .iter()
-            .map(|k| crate::runtime_impl::kind_tag::KindTag::from_kind(&k.kind))
-            .collect();
-        topo.retain(|&kid| !kind_tags[usize::from(kid)].is_sense());
-        let mut sense_seeds = Vec::with_capacity(n - topo.len());
+        // Ring starts follow knot order, which is the checkpoint layout of the delay buffer.
+        let mut delay_offsets: Vec<(KnotId, u16)> = Vec::new();
+        let mut constants = Vec::new();
+        let mut sense_domains = alloc::vec![None; n];
+        let mut sense_seeds = Vec::new();
         for (ki, k) in knots.iter().enumerate() {
             let kid = dense_knot_id(ki, &weave_id)?;
             let start = offsets[ki];
             let inbound = &inbound_edges[start..offsets[ki + 1]];
-            inbound_rows.push(GatherRow::new(start, inbound));
             for p in ports_of(&k.kind) {
                 if p.dir == PortDir::In {
-                    // Only unwired Ins are zeroed each loom; wired Ins are gathered.
+                    // Only unwired Ins are listed; wired Ins are gathered.
                     let wired = inbound.iter().any(|&(_, _, ts)| ts == p.slot);
                     if !wired {
                         // A dense u16 knot has eight slots; the absolute index fits in 19 bits.
@@ -481,9 +513,10 @@ impl CompiledWeave {
             }
             match &k.kind {
                 KnotKind::Constant { value, .. } => {
-                    sense_seeds.push(SenseSeed::Constant { kid, value: *value });
+                    constants.push((kid, *value));
                 }
-                KnotKind::SignalIn { .. } => {
+                KnotKind::SignalIn { domain } => {
+                    sense_domains[ki] = Some(*domain);
                     sense_seeds.push(SenseSeed::SignalIn { kid });
                 }
                 KnotKind::OnStart => {
@@ -492,47 +525,58 @@ impl CompiledWeave {
                 KnotKind::Delay { ticks } if *ticks != 0 => {
                     let (offset, end) =
                         delay_buffer_layout(delay_buffer_len, usize::from(*ticks), &weave_id)?;
-                    kind_tags[ki] = crate::runtime_impl::kind_tag::KindTag::Delay {
-                        ticks: *ticks,
-                        offset,
-                    };
+                    delay_offsets.push((kid, offset));
                     delay_buffer_len = end;
                 }
                 KnotKind::SignalOut { .. } => act_signals += 1,
-                KnotKind::EmitCommand { .. } => {
-                    act_emits += 1;
-                    let enable_wired = inbound.iter().any(|&(_, _, ts)| ts == PortSlot::new(1));
-                    kind_tags[ki] =
-                        crate::runtime_impl::kind_tag::KindTag::EmitCommand { enable_wired };
-                }
-                KnotKind::Random { .. } => {
-                    let mut min_wired = false;
-                    let mut max_wired = false;
-                    for &(_, _, ts) in inbound {
-                        if ts == PortSlot::new(0) {
-                            min_wired = true;
-                        } else if ts == PortSlot::new(1) {
-                            max_wired = true;
-                        }
-                    }
-                    kind_tags[ki] = kind_tags[ki].with_random_wiring(min_wired, max_wired);
+                KnotKind::EmitCommand { .. } => act_emits += 1,
+                _ => {}
+            }
+        }
+
+        let mut steps = Vec::with_capacity(n - constants.len() - sense_seeds.len());
+        for kid in topo {
+            let ki = usize::from(kid);
+            let k = &knots[ki];
+            let start = offsets[ki];
+            let inbound = &inbound_edges[start..offsets[ki + 1]];
+            let source_of = |slot| {
+                inbound
+                    .iter()
+                    .find(|&&(_, _, ts)| ts == PortSlot::new(slot))
+            };
+            let wired = |slot| source_of(slot).is_some();
+            let Some(mut tag) = KindTag::from_kind(&k.kind, wired) else {
+                continue;
+            };
+            match &k.kind {
+                KnotKind::Delay { ticks } if *ticks != 0 => {
+                    let ring = delay_offsets
+                        .binary_search_by_key(&kid, |&(kid, _)| kid)
+                        .expect("every nonempty delay has a ring");
+                    tag = KindTag::Delay {
+                        ticks: *ticks,
+                        offset: delay_offsets[ring].1,
+                    };
                 }
                 KnotKind::Calc {
                     domain,
                     op: CalcOp::Div,
                 } => {
-                    if let Some(&(from, _, _)) =
-                        inbound.iter().find(|&&(_, _, ts)| ts == PortSlot::new(1))
-                    {
+                    if let Some(&(from, _, _)) = source_of(1) {
                         if let KnotKind::Constant { value, .. } = knots[usize::from(from)].kind {
-                            kind_tags[ki] = crate::runtime_impl::kind_tag::KindTag::calc_div_const(
-                                *domain, value,
-                            );
+                            tag = KindTag::calc_div_const(*domain, value);
                         }
                     }
                 }
                 _ => {}
             }
+            steps.push(Step {
+                inputs: GatherRow::inputs(start, inbound),
+                tag,
+                kid,
+                act: k.path.or(k.cmd).unwrap_or_default(),
+            });
         }
 
         let seed_mix = fnv1a64(weave_id.as_bytes());
@@ -556,11 +600,11 @@ impl CompiledWeave {
                 name_to_id,
                 path_names,
                 cmd_names,
-                inbound_rows,
                 inbound_edges,
                 clear_port_idx,
-                topo,
-                kind_tags,
+                constants,
+                steps,
+                sense_domains,
                 sense_seeds,
                 max_emits_per_tick: opts.max_emits_per_tick,
                 seed_mix,
@@ -607,6 +651,7 @@ impl CompiledWeave {
             dropped_emits: 0,
             tick: 0,
             phase: 0,
+            fixed_ports_dirty: true,
             rng: (base.0 ^ self.plan.seed_mix) | 1,
             state_fingerprint: self.plan.state_fingerprint,
         })
@@ -756,7 +801,11 @@ impl Runtime {
 
     /// Borrow for host sense writes (`set_sense` with dense ids only).
     pub fn port_writer(&mut self) -> PortWriter<'_> {
-        PortWriter { rt: self }
+        PortWriter {
+            owner: self.owner,
+            sense_domains: &self.plan.sense_domains,
+            sense_values: &mut self.sense_values,
+        }
     }
 
     /// Read-only view of acts and dropped-emit telemetry for this frame.
@@ -811,6 +860,9 @@ impl Runtime {
     }
 
     /// Write a catalog port, leaving storage unchanged on a handle error.
+    ///
+    /// The next [`Self::loom`] restores constants and zeroes unwired inputs.
+    /// Use [`PortWriter::set_sense`] for host input that persists across frames.
     #[inline]
     pub fn set_port_checked(
         &mut self,
@@ -824,6 +876,7 @@ impl Runtime {
             .get_mut(i)
             .ok_or(HandleError::InvalidPort { knot, port: slot })?;
         *p = v;
+        self.fixed_ports_dirty = true;
         Ok(())
     }
 
@@ -856,23 +909,17 @@ impl Runtime {
         }
     }
 
-    /// Number of bind-time kind tags (equals knot count after successful bind).
-    ///
-    /// Bind-shape introspection for tests and tooling — not used on the settle hot path.
+    /// Count all bound knots, including constants and seeds without evaluation steps.
     pub fn kind_tag_count(&self) -> usize {
-        self.plan.kind_tags.len()
+        self.plan.knots.len()
     }
 
-    /// Flat clear-index count (all In ports across the weave).
-    ///
-    /// Bind-shape introspection for tests and tooling — not used on the settle hot path.
+    /// Count unwired inputs that must hold zero when the graph settles.
     pub fn clear_port_index_count(&self) -> usize {
         self.plan.clear_port_idx.len()
     }
 
-    /// CSR inbound edge count.
-    ///
-    /// Bind-shape introspection for tests and tooling — not used on the settle hot path.
+    /// Count all bound threads, including inputs copied directly by a step.
     pub fn inbound_edge_count(&self) -> usize {
         self.plan.inbound_edges.len()
     }
@@ -893,6 +940,7 @@ impl Runtime {
         let i = self.port_index(knot, slot);
         debug_assert!(i < self.port_vals.len());
         self.port_vals[i] = v;
+        self.fixed_ports_dirty = true;
     }
 }
 
@@ -937,6 +985,10 @@ mod tests {
         .expect("malformed internal weave must not bind")
     }
 
+    fn tag_of(plan: &CompiledPlan, kid: KnotId) -> KindTag {
+        plan.steps.iter().find(|step| step.kid == kid).unwrap().tag
+    }
+
     fn knot(id: &str, kind: KnotKind) -> KnotDef {
         KnotDef {
             id: String::from(id),
@@ -965,17 +1017,13 @@ mod tests {
         b.connect(from, to).unwrap();
         let weave = b.build().unwrap();
         let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
-        assert_eq!(rt.plan.sense_seeds.len(), 2, "SignalIn + Constant only");
+        assert_eq!(rt.plan.sense_seeds.len(), 1, "SignalIn only");
         assert!(rt
             .plan
             .sense_seeds
             .iter()
             .any(|s| matches!(s, SenseSeed::SignalIn { .. })));
-        assert!(rt
-            .plan
-            .sense_seeds
-            .iter()
-            .any(|s| matches!(s, SenseSeed::Constant { value, .. } if *value == ONE)));
+        assert!(matches!(rt.plan.constants[..], [(_, ONE)]));
         let mut b = Weave::builder("e").unwrap();
         let k_btn = b
             .knot("btn", KnotKind::signal_in(SignalDomain::Bool))
@@ -995,8 +1043,8 @@ mod tests {
         .unwrap();
         let em = *rt.plan.name_to_id.get("em").expect("em knot");
         assert!(matches!(
-            rt.plan.kind_tags[usize::from(em)],
-            crate::runtime_impl::kind_tag::KindTag::EmitCommand {
+            tag_of(&rt.plan, em),
+            KindTag::EmitCommand {
                 enable_wired: false
             }
         ));
@@ -1206,12 +1254,11 @@ mod tests {
         let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
         let d = *rt.plan.name_to_id.get("d").expect("div knot");
         assert!(matches!(
-            rt.plan.kind_tags[usize::from(d)],
-            crate::runtime_impl::kind_tag::KindTag::CalcDivLevelConst { divisor } if divisor == ONE
+            tag_of(&rt.plan, d),
+            KindTag::CalcDivLevelConst { divisor } if divisor == ONE
         ));
     }
 
-    /// Bind builds KindTag cache, flat clear indices, and CSR inbound.
     #[test]
     fn bind_builds_hot_path_tables() {
         let mut b = Weave::builder("h").unwrap();
@@ -1233,7 +1280,7 @@ mod tests {
         assert_eq!(rt.kind_tag_count(), weave.knots().len());
         assert_eq!(rt.clear_port_index_count(), 0);
         assert_eq!(rt.inbound_edge_count(), 2);
-        assert_eq!(rt.plan.inbound_rows.len(), weave.knots().len());
+        assert_eq!(rt.plan.steps.len(), 2, "senses are seeded, not evaluated");
         let n_id = KnotId::try_from(1usize).unwrap();
         rt.set_port_hot(n_id, PortSlot::new(0), ONE);
         assert_eq!(rt.get_port_hot(n_id, PortSlot::new(0)), ONE);
@@ -1502,10 +1549,7 @@ mod tests {
 
         let rt = Runtime::bind(b.build().unwrap(), BindOpts::default()).unwrap();
         let div = rt.plan.name_to_id["div"];
-        assert!(matches!(
-            rt.plan.kind_tags[usize::from(div)],
-            crate::runtime_impl::kind_tag::KindTag::CalcDivLevel
-        ));
+        assert!(matches!(tag_of(&rt.plan, div), KindTag::CalcDivLevel));
     }
 
     #[test]
@@ -1521,10 +1565,7 @@ mod tests {
         let runtime = CompiledWeave::compile(weave, CompileOpts::default())
             .expect("the defensive bind phase can represent an unwired calc");
 
-        assert!(matches!(
-            runtime.plan.kind_tags[0],
-            crate::runtime_impl::kind_tag::KindTag::CalcDivLevel
-        ));
+        assert!(matches!(runtime.plan.steps[0].tag, KindTag::CalcDivLevel));
     }
 
     #[test]

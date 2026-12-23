@@ -94,10 +94,10 @@ pub fn mul(a: Signal, b: Signal) -> Signal {
     }
 }
 
-/// Path-local div; `b == ZERO` yields [`ZERO`]. Prefer Calc knots in graphs.
+/// Divide two signals, returning [`ZERO`] for a zero divisor in either numeric mode.
 ///
-/// Fast paths: identity on `ONE`, and Q-domain negate on `-ONE` (i32) so
-/// `i32::MIN` still saturates rather than panicking on a raw shift/div path.
+/// Q16 division truncates toward zero and saturates at the `i32` bounds,
+/// including when dividing `i32::MIN` by `-ONE`.
 #[inline]
 pub fn div(a: Signal, b: Signal) -> Signal {
     if b == ZERO {
@@ -115,8 +115,25 @@ pub fn div(a: Signal, b: Signal) -> Signal {
         if b == -ONE {
             return a.saturating_neg();
         }
-        let n = (a as i64) << FRAC_BITS;
-        (n / b as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+        let n = u64::from(a.unsigned_abs()) << FRAC_BITS;
+        let magnitude = div_u64(n, u64::from(b.unsigned_abs())) as i64;
+        let quotient = if (a < 0) != (b < 0) {
+            -magnitude
+        } else {
+            magnitude
+        };
+        quotient.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+/// `n / d`, dividing in 32 bits when both fit. Constrained 32-bit targets have no
+/// 64-bit divide instruction and call a software routine for the wide case.
+#[cfg(feature = "signal-i32")]
+#[inline]
+pub(crate) fn div_u64(n: u64, d: u64) -> u64 {
+    match (u32::try_from(n), u32::try_from(d)) {
+        (Ok(n), Ok(d)) => u64::from(n / d),
+        _ => n / d,
     }
 }
 
@@ -208,6 +225,9 @@ mod tests {
             assert_eq!(div(ONE * 2, ONE), ONE * 2);
             assert_eq!(div(ONE * 3, ONE), ONE * 3, "div by ONE identity");
             assert_eq!(div(ONE, -ONE), -ONE, "div by -ONE");
+            assert_eq!(div(ONE, -2 * ONE), -ONE / 2);
+            assert_eq!(div(-ONE, -2 * ONE), ONE / 2);
+            assert_eq!(div(-7, 3 * ONE), -2, "quotients truncate toward zero");
             assert_eq!(div(ONE, ZERO), ZERO);
             assert_eq!(sat_add(from_count(1), from_count(2)), from_count(3));
             assert_eq!(sat_sub(from_count(5), from_count(2)), from_count(3));

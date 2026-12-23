@@ -226,6 +226,51 @@ fn patterns_support_every_endpoint_combination() {
 }
 
 #[test]
+fn rooms_can_hold_more_threads_than_the_macro_recursion_limit() {
+    macro_rules! wide_rooms {
+        ($source:ident $pulse:ident; $($gate:ident)*) => {
+            [
+                wide_rooms!(@room $source { } { } $($gate)*),
+                wide_rooms!(@room $source
+                    { $pulse = ("pulse", &edge_pattern()); }
+                    { $source.out -> $pulse.in("start"); }
+                    $($gate)*),
+            ]
+        };
+        (@room $source:ident { $($pattern:tt)* } { $($first:tt)* } $($gate:ident)*) => {
+            weave! {
+                id: "wide";
+                knots {
+                    $source = KnotKind::signal_in(SignalDomain::Bool);
+                    $( $gate = KnotKind::And { arity: 4 }; )*
+                }
+                patterns { $($pattern)* }
+                threads {
+                    $($first)*
+                    $(
+                        $source.out -> $gate.in_0;
+                        $source.out -> $gate.in_1;
+                        $source.out -> $gate.in_2;
+                        $source.out -> $gate.in_3;
+                    )*
+                }
+            }
+            .unwrap()
+        };
+    }
+
+    let [plain, mixed] = wide_rooms!(source pulse;
+        a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9
+        c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9
+    );
+
+    assert_eq!(plain.threads().len(), 160);
+    assert_eq!(mixed.threads().len(), 161);
+    assert_eq!(plain.threads()[..], mixed.threads()[1..]);
+    assert_eq!(plain.threads()[159].to, PortRefDef::new("d9", "in_3"));
+}
+
+#[test]
 fn expressions_are_evaluated_once_in_source_order() -> Result<(), BuildError> {
     use std::cell::RefCell;
 

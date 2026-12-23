@@ -1,9 +1,9 @@
 //! Opaque, durable continuation checkpoints for [`Runtime`](super::Runtime).
 //!
 //! Capture a snapshot after loom settles and the host has applied the outbox,
-//! before the next [`Runtime::begin_frame`]. Checkpoints store mutable knot
-//! state and host-fed senses only — outbox effects are never replayed by
-//! [`Runtime::restore`].
+//! before the next [`Runtime::begin_frame`]. Checkpoints preserve knot state,
+//! port values, held senses, time and the random stream. [`Runtime::restore`]
+//! clears the outbox so the host cannot apply saved effects twice.
 
 use crate::foundation::Signal;
 use crate::foundation::{KnotId, NumericPath, PortSlot, Seed};
@@ -630,12 +630,13 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError`] when the format version, executable
-    /// fingerprint, buffer shape, or saved outbox handles are incompatible.
+    /// Returns [`RestoreError`] for an incompatible format, numeric path or
+    /// executable fingerprint, an unsettled frame, or invalid state data.
     pub fn restore(&mut self, state: &RuntimeState) -> Result<(), RestoreError> {
         self.validate_checkpoint(state)?;
         self.sense_values.copy_from_slice(&state.data.sense_values);
         self.port_vals.copy_from_slice(&state.data.port_vals);
+        self.fixed_ports_dirty = true;
         self.prev_in.copy_from_slice(&state.data.prev_in);
         self.prev_dec.copy_from_slice(&state.data.prev_dec);
         self.counter.copy_from_slice(&state.data.counter);
@@ -799,31 +800,38 @@ impl Runtime {
         fingerprint: u64,
         data: ReportData<'_>,
     ) -> RuntimeStateReport {
+        use crate::foundation::KnotKind;
+        use crate::runtime_impl::kind_tag::KindTag;
+        // Reports visit knots by name, but delay offsets live in evaluation order.
+        let mut delay_offsets = alloc::vec![0; self.plan.knots.len()];
+        for step in &self.plan.steps {
+            if let KindTag::Delay { offset, .. } = step.tag {
+                delay_offsets[usize::from(step.kid)] = usize::from(offset);
+            }
+        }
         let mut entries = Vec::new();
         for (name, id) in &self.plan.name_to_id {
             let i = usize::from(*id);
-            use crate::foundation::KnotKind;
-            use crate::runtime_impl::kind_tag::KindTag;
-            match (&self.plan.knots[i].kind, self.plan.kind_tags[i]) {
-                (KnotKind::SignalIn { .. }, _) => entries.push(RuntimeStateEntry::Sense {
+            match &self.plan.knots[i].kind {
+                KnotKind::SignalIn { .. } => entries.push(RuntimeStateEntry::Sense {
                     knot: name.clone(),
                     value: data.sense_values[i],
                 }),
-                (KnotKind::Flag { .. }, _) => entries.push(RuntimeStateEntry::Flag {
+                KnotKind::Flag { .. } => entries.push(RuntimeStateEntry::Flag {
                     knot: name.clone(),
                     value: data.flag[i],
                 }),
-                (KnotKind::Counter, _) => entries.push(RuntimeStateEntry::Counter {
+                KnotKind::Counter => entries.push(RuntimeStateEntry::Counter {
                     knot: name.clone(),
                     value: data.counter[i],
                 }),
-                (KnotKind::Timer { .. }, _) => entries.push(RuntimeStateEntry::Timer {
+                KnotKind::Timer { .. } => entries.push(RuntimeStateEntry::Timer {
                     knot: name.clone(),
                     remaining: data.timer_left[i],
                 }),
-                (_, KindTag::Delay { ticks, offset }) => {
-                    let offset = usize::from(offset);
-                    let len = usize::from(ticks);
+                KnotKind::Delay { ticks } => {
+                    let offset = delay_offsets[i];
+                    let len = usize::from(*ticks);
                     let head = usize::from(data.delay_head[i]);
                     let values = if len == 0 {
                         Vec::new()
@@ -836,16 +844,16 @@ impl Runtime {
                     };
                     entries.push(RuntimeStateEntry::Delay {
                         knot: name.clone(),
-                        len: ticks,
+                        len: *ticks,
                         head: data.delay_head[i],
                         values,
                     });
                 }
-                (KnotKind::OnStart, _) => entries.push(RuntimeStateEntry::OnStart {
+                KnotKind::OnStart => entries.push(RuntimeStateEntry::OnStart {
                     knot: name.clone(),
                     completed: data.on_start_done[i],
                 }),
-                (KnotKind::Random { .. }, _) => {
+                KnotKind::Random { .. } => {
                     #[cfg(feature = "signal-f32")]
                     let last_sample = f32::from_bits(data.counter[i] as u32);
                     #[cfg(feature = "signal-i32")]
@@ -856,12 +864,11 @@ impl Runtime {
                         stream_is_opaque: true,
                     });
                 }
-                (KnotKind::RisingFromZero | KnotKind::FallingToZero | KnotKind::Change, _) => {
-                    entries.push(RuntimeStateEntry::Edge {
+                KnotKind::RisingFromZero | KnotKind::FallingToZero | KnotKind::Change => entries
+                    .push(RuntimeStateEntry::Edge {
                         knot: name.clone(),
                         previous: data.prev_in[i],
-                    })
-                }
+                    }),
                 _ => {}
             }
         }

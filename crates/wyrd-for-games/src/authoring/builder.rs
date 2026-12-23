@@ -3,7 +3,8 @@
 //! Handles and ports are tied to one [`WeaveBuilder`] instance so foreign
 //! endpoints cannot be connected across builders. Endpoint resolution checks
 //! catalog port names and directions before threads are recorded. Final
-//! structural checks (cycles, fan-in, budgets) run in [`WeaveBuilder::build`].
+//! structural checks such as cycles and fan-in run in [`WeaveBuilder::build`].
+//! Bind applies the host's resource budget to the finished weave.
 
 use alloc::borrow::Cow;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -204,6 +205,20 @@ impl WeaveBuilder {
             to: PortRefDef::new(to_knot.id.clone(), to.name),
         });
         Ok(self)
+    }
+
+    /// Connect the plain `knot.port -> knot.port` threads of [`weave!`](crate::weave) in order.
+    #[doc(hidden)]
+    pub fn __threads(
+        &mut self,
+        threads: &[(&KnotHandle, &str, &KnotHandle, &str)],
+    ) -> Result<(), BuildError> {
+        for &(from, from_port, to, to_port) in threads {
+            let from = self.output(from, from_port)?;
+            let to = self.input(to, to_port)?;
+            self.connect(from, to)?;
+        }
+        Ok(())
     }
 
     /// Expand a validated [`Pattern`] under `instance_id/` and return export ports.
