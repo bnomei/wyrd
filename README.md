@@ -11,9 +11,9 @@ Wyrd is a Rust library for composing game behavior as validated signal graphs. Y
 `Weave`, bind it once into dense runtime state, sample host inputs, settle the graph, and apply
 its outputs back to your game.
 
-**Status:** Wyrd 0.7 is a pre-1.0 release line. CI gates the engine-neutral crate, Bevy adapter,
-feature matrix, public Rustdoc, and package manifest; the publish workflow creates and cross-checks
-the exact package artifacts. Minor 0.x releases may make breaking public-API
+**Status:** Wyrd 0.8 is a pre-1.0 release line. CI checks the engine-neutral crate, optional
+declaration compiler, Bevy adapter, feature matrix, public Rustdoc and package manifests.
+The publish workflow cross-checks the packaged crates. Minor 0.x releases may make breaking public-API
 changes; patch releases preserve the public Rust API unless the changelog calls out a required
 correction.
 
@@ -55,6 +55,7 @@ Instead, a host turns "crate is on the sun pad" into a `SignalIn`, and interpret
 That keeps a puzzle rule portable between engines and makes world ownership explicit.
 
 - Start with a single signal path in the [quickstart](#quickstart).
+- [Evaluate several candidates on one tick](#evaluate-several-candidates-on-one-tick) with a named `weave!`.
 - Learn the intended scope, multi-room handoff, and the Zelda-/Game Builder Garage-inspired
   composition model in the [vision and scope guide](docs/concepts/vision-and-scope.md).
 - Choose a tested puzzle shape—including the chamber-scale capstone—in the
@@ -79,7 +80,7 @@ This writes the following dependency entry:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.7.0" }
+wyrd = { package = "wyrd-for-games", version = "0.8.0" }
 ```
 
 To verify a checkout with a small end-to-end test:
@@ -144,6 +145,52 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 `Runtime::bind` consumes the validated `Weave`. The resulting `Runtime` is the sole executable
 artifact, and `loom()` is infallible after a successful bind.
+
+### Evaluate several candidates on one tick
+
+Enable `features = ["declarations"]` on `wyrd` to generate a typed binding. Here a patrol
+can speed up to chase a target, but an obstacle always wins. The host sets the speed to zero
+for a blocked patrol and leaves it alone when no rule matches.
+
+```rust
+use wyrd::{weave, HostTime};
+
+weave! {
+    mod director {
+        id: "patrol";
+        senses { patrol, chase, blocked: Bool; }
+        knots {
+            pace = last {
+                patrol  => 2;
+                chase   => 5;
+                blocked => 0;
+            } else 0;
+        }
+        threads {
+            pace.out     -> speed: Count;
+            pace.matched -> update: Bool;
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use director::Senses;
+
+    let mut director = director::bind()?;
+    let time = HostTime { tick: 42 };
+    let scout = Senses { patrol: true, chase: true, blocked: false };
+    assert_eq!(director.eval(time, &scout)?.speed, 5);
+    let stop = director.eval(time, &Senses { blocked: true, ..scout })?;
+    let idle = director.eval(time, &Senses { patrol: false, chase: false, ..scout })?;
+    assert_eq!((stop.speed, stop.update), (0, true));
+    assert_eq!((idle.speed, idle.update), (0, false));
+    Ok(())
+}
+```
+
+`last` picks the last matching row in source order. Each `eval` supplies a complete sample
+and reuses the same graph. [Tier E](https://docs.rs/wyrd-for-games/latest/wyrd/examples/tier_e/)
+shows how to share a pattern, read rows from a table and keep a timer across ticks.
 
 ## How a host tick works
 
@@ -227,8 +274,8 @@ Add both published packages under their library target names:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.7.0" }
-wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.7.0" }
+wyrd = { package = "wyrd-for-games", version = "0.8.0" }
+wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.8.0" }
 ```
 
 Use the adapter through `wyrd_bevy` alongside the engine-neutral `wyrd` API.
@@ -250,15 +297,14 @@ host-owned `Door` component, and emits confirmations when the component changes.
 ## Learn through tiered examples
 
 [`wyrd::examples`](https://docs.rs/wyrd-for-games/latest/wyrd/examples/) presents ordered,
-executable lessons. Each lesson is a complete Rustdoc example checked as a doctest; the core
-API example in this README remains the intentionally duplicated quickstart.
+executable lessons. Each lesson is a complete Rustdoc example checked as a doctest.
 
 | Tier | Focus | Lessons |
 | --- | --- | --- |
 | **A** | Foundations | Not, two-input And, bind/sample/loom, `tick_once`, validation failure |
 | **B** | Reusable Weaves | Monostable Pattern, two-plate door, Flag, Counter threshold, Delay |
 | **C** | Game-logic patterns | Latches, timers, cooldowns, Threshold, Map, Digitize, OnStart, Emit, Or, typed Composer |
-| **D** | Chamber-scale composition | Multi-object latch, moving-host target, and one-shot room-transition request |
+| **D** | Chamber-scale composition | Multi-object latch, moving-host target, room-transition request, checkpoints and presets |
 | **E** | Named declarations | [Rescue dispatch](crates/wyrd-for-games/src/examples/tier_e/e01_rescue_dispatch.rs), [delivery rates](crates/wyrd-for-games/src/examples/tier_e/e02_delivery_table.rs), [timed lock](crates/wyrd-for-games/src/examples/tier_e/e03_canal_lock.rs) |
 
 Check the complete ladder with the same features used by docs.rs:
@@ -316,7 +362,7 @@ path and the allocator supplied by the host application:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.7.0", default-features = false, features = ["alloc", "signal-i32"] }
+wyrd = { package = "wyrd-for-games", version = "0.8.0", default-features = false, features = ["alloc", "signal-i32"] }
 ```
 
 Bind a Weave when loading a room or scene, resolve its dense sense/path handles
@@ -331,26 +377,19 @@ claim.
 
 ## Performance
 
-Wyrd 0.7.0 took **28% less time with f32 and 33% less with Q16** to sample inputs,
-settle the shrine chamber and apply its outputs. The table shows the change in elapsed
-time from `v0.6.0` for the same workloads. Lower is better.
+Bind once and measure the work your game repeats. On a 32-row freight table, Wyrd 0.8.0
+evaluated **100 candidates in 7.52 µs with f32 and 6.39 µs with Q16**. Each candidate
+supplied its own inputs and read two outputs at the same host tick. Building and binding
+the table took 178 µs and 197 µs respectively, outside the timed batch.
 
-| Work per iteration | f32 | Q16 |
-|---|---:|---:|
-| Shrine chamber, one host tick | −28% | −33% |
-| 32 parallel three-tick delays, one frame | −27% | −26% |
-| 64 parallel square roots, one frame | −30% | −29% |
-| 64 checked sense writes, no settle | −12% | −43% |
-| One checked sense write, no settle | +19% | +23% |
+These are medians of eight Divan run medians on one x86-64 Intel Xeon CPU with Rust 1.97.1
+and release LTO. Small graphs, alternating operations and frequent checkpoints have different
+costs. See the [0.8.0 changelog](CHANGELOG.md#080---2026-12-26) for the comparison and
+the [performance model](docs/concepts/performance-model.md) for the Q16 command and setup costs.
 
-The last two rows include acquiring a `PortWriter`. Reuse one writer for a batch of
-inputs. The single-write cost matters most when a host acquires a writer for each input.
-
-These are median time changes across 24 paired Divan runs per row and signal mode,
-alternating versions on two pinned x86-64 Intel Xeon CPUs with Rust 1.97.1 and release
-LTO. They exclude rendering and graph construction. See the [0.7.0 changelog](CHANGELOG.md#070---2026-12-23)
-for the benchmark commands and the [performance model](docs/concepts/performance-model.md)
-for guidance on profiling your own graph.
+```bash
+cargo bench -p wyrd-for-games --features declarations --bench named_weave -- eval_100
+```
 
 ## Validate changes
 
@@ -362,10 +401,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the full local performance suite:
+Run the local performance suite, including the named declarations benchmark:
 
 ```bash
-cargo bench --workspace
+cargo bench --workspace --features wyrd-for-games/declarations
 ```
 
 Divan runs the runtime and Bevy benchmarks locally.

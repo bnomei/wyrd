@@ -4,20 +4,54 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
-## Unreleased
+## 0.8.0 - 2026-12-26
 
-- Enable `declarations` for named `weave!` and `pattern!` modules. Declare typed senses,
-  expressions, reusable patterns and outputs. Bind once for independent `eval` calls or
-  choose `mode: persistent;` for explicit frames, timers and commands. The existing macro
+The core, the new optional declaration compiler and the Bevy adapter share version 0.8.0.
+Enable `declarations` on `wyrd-for-games` to use the compiler. The minimum Rust versions
+remain 1.75 for the core and compiler and 1.97.1 for Bevy.
+
+- Named `weave!` and `pattern!` modules declare typed senses, expressions, reusable patterns
+  and outputs. [Bind once for independent `eval` calls](README.md#evaluate-several-candidates-on-one-tick)
+  or choose `mode: persistent;` for explicit frames, timers and commands. The existing macro
   forms keep their default dependency set.
 - `Composer::all` and `any` group Boolean wires. `last` and `last_from` select the last
   matching row in source order and expose a separate match bit. The generated graphs use
   the existing catalog, validation limits and runtime.
-- `WeaveBuilder` reuses resolved knot indices during validation. Binding stores source
-  ports directly in each evaluation step and selects the operation for each Boolean gate
-  width. Graph ordering, budgets and the checkpoint format are unchanged.
-- The `named_weave` benchmark separates 100 decisions on one warm binding (`eval_100`)
-  from graph construction and binding. See the [performance guide](docs/concepts/performance-model.md#measure-the-right-thing).
+- `WeaveBuilder` reuses resolved knot indices during validation.
+- Binding groups independent operations of the same kind and compiles eligible choices of
+  3 to 512 rows into bit masks. This also works for hand-wired `Select` graphs. Outbox
+  order, random draws, graph budgets and the checkpoint format stay the same.
+- Reading a deferred choice intermediate with `get_port_checked` can allocate. Expose
+  frequently read values through `SignalOut` instead. Checkpoints reconstruct port rows;
+  `snapshot_into` can reuse the temporary storage.
+
+The `named_weave` benchmark compares 0.8.0 with the
+[first implementation of named declarations](https://github.com/bnomei/wyrd/commit/0d939dafb756a03066bbe712b7fb8a68284125af).
+The released 0.7.0 had no named declarations. On the 32-row freight table, 100 decisions on
+one binding took 78% less time in f32 and 78.5% less in Q16. Building and binding the table
+took about 15% longer. Small graphs and chains that alternate operations can also take longer.
+Reusing a checkpoint on a 64-knot `Not` chain took 2.6 times as long on both signal paths.
+
+To repeat the measurements on each revision:
+
+```bash
+for mode in f32 i32; do
+  cargo bench --locked -p wyrd-for-games --no-default-features \
+    --features "std,signal-$mode,declarations" --bench named_weave -- \
+    --timer os --threads 1 --sample-count 1200 --sample-size 1 eval_100
+  cargo bench --locked -p wyrd-for-games --no-default-features \
+    --features "std,signal-$mode,declarations" --bench named_weave -- \
+    --timer os --threads 1 --sample-count 180 --sample-size 2 'build|bind'
+  cargo bench --locked -p wyrd-for-games --no-default-features \
+    --features "std,signal-$mode,declarations" --bench runtime_foundation -- \
+    --timer os --threads 1 --sample-count 400 --sample-size 128 state_snapshot_reused_not_64
+done
+```
+
+These are median changes between paired Divan run medians across eight alternating pairs
+per signal path, using Rust 1.97.1 with release LTO on one pinned x86-64 Intel Xeon CPU.
+The [performance guide](docs/concepts/performance-model.md#measure-the-right-thing) explains
+what each benchmark includes.
 
 ## 0.7.0 - 2026-12-23
 
@@ -35,8 +69,19 @@ conversion. The minimum Rust versions remain 1.75 for the core and 1.97.1 for Be
 - `PortWriter` checks sense domains in a compact table. Batches got faster, but acquiring
   a writer for just one checked write took 19% longer in f32 and 23% longer in Q16.
 
-The [runtime benchmarks](README.md#performance) compare 0.7.0 with `v0.6.0`. The shrine
-tick took 28% less time in f32 and 33% less in Q16. To repeat the workloads on each version:
+Elapsed time for 0.7.0 compared with `v0.6.0`, using Rust 1.97.1 with release LTO on
+x86-64 Intel Xeon CPUs. These measurements exclude rendering and graph construction.
+
+| Work per iteration | f32 | Q16 |
+|---|---:|---:|
+| Shrine chamber, one host tick | −28% | −33% |
+| 32 parallel three-tick delays, one frame | −27% | −26% |
+| 64 parallel square roots, one frame | −30% | −29% |
+| 64 checked sense writes, no settle | −12% | −43% |
+| One checked sense write, no settle | +19% | +23% |
+
+The last two rows include acquiring a `PortWriter`. Reuse one writer for a batch of
+inputs. To repeat the workloads on each version:
 
 ```bash
 for mode in f32 i32; do

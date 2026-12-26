@@ -62,6 +62,9 @@
 //! assert_eq!(desk.eval(time, &loss)?.amount, -24);
 //! let waiver = desk.eval(time, &freight::Senses { insured: true, ..loss })?;
 //! assert_eq!((waiver.amount, waiver.priced), (0, true));
+//! // Nothing to ship: even a late delivery incurs no fee.
+//! let empty = desk.eval(time, &freight::Senses { stock: 5, ..late })?;
+//! assert_eq!((empty.amount, empty.priced), (0, false));
 //! # Ok(())
 //! # }
 //! ```
@@ -71,9 +74,12 @@
 //! that the mapping covers every variant. An empty fact list always matches;
 //! an empty table selects the fallback and clears `.matched`.
 //!
-//! This example crosses the soft depth threshold. It still binds under the
-//! default hard limits. Rows become graph topology at construction.
-//! Rebuild after editing the table.
+//! Bind once for the whole table. Changing a shipment only needs another
+//! `eval`, even at the same tick. Changing a row requires rebuilding the
+//! graph. Binding can combine rows into a single scan, but the full graph
+//! still counts toward the budget. This example crosses the soft depth
+//! threshold and stays within the default hard limits.
+//!
 //! For rows loaded at run time, use [`Composer::last_from`](crate::Composer::last_from)
 //! inside [`Weave::compose`](crate::Weave::compose).
 //!

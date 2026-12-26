@@ -7,6 +7,8 @@ starts with the reader's job, while rustdoc and the source remain the exact API 
 
 - Start with the repository [quickstart](../README.md#quickstart) when you want the smallest
   complete `SignalIn` → `SignalOut` path.
+- [Evaluate several candidates on one tick](../README.md#evaluate-several-candidates-on-one-tick)
+  to see how `last` distinguishes a zero override from a missing match.
 - Read [vision and scope](concepts/vision-and-scope.md) when you need to decide what belongs in a
   Weave, what remains host-owned, and how local puzzle machines participate in a larger game.
 - Follow the [`wyrd::examples`](https://docs.rs/wyrd-for-games/latest/wyrd/examples/) tiers for
@@ -18,9 +20,8 @@ starts with the reader's job, while rustdoc and the source remain the exact API 
 
 ## Documentation boundaries
 
-The tracked pages in this directory describe the 0.4 source line. Local `docs/` research and
-planning material remains intentionally ignored: it may contain candidate APIs, raw investigation,
-or historical measurements. Do not treat it as a public or current contract.
+These guides describe the source in this checkout. For a published version, use the matching
+Git tag and select that version on docs.rs.
 
 For exact catalog ports, runtime errors, and public signatures, start from the package READMEs and
 their linked source:

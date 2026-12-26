@@ -27,11 +27,11 @@ Both create the immutable graph values used by bind; they do not introduce a
 parallel runtime representation.
 
 Enable `declarations` to write a named module inside either macro. A named
-`weave!` generates `Senses`, `Signals` and `bind()`. Each `eval(time, &senses)`
-settles a complete, independent sample. A named `pattern!` exports typed wires
-for reuse. For timers or commands, add `mode: persistent;` and use `sample`,
-`loom` and `signals` instead. The compiler is optional and runs on the build
-host, including when targeting `no_std` with `alloc`.
+`weave!` generates `Senses`, `Signals` and `bind()`. Bind once and call
+`eval(time, &senses)` for each candidate, even on the same tick. A named
+`pattern!` exports typed wires for reuse. For timers or commands, add
+`mode: persistent;` and use `sample`, `loom` and `signals` instead. The optional
+compiler runs on the build host, including when targeting `no_std` with `alloc`.
 
 Implement `Recipe` when a graph is a reusable host contract. Its associated
 `Ports` type resolves dense runtime handles once after bind, and
@@ -75,13 +75,14 @@ for command in runtime.outbox().emits() {
 }
 ```
 
-Steady-state loom does not allocate topology: inbound edges and slots are
-precomputed during bind. Keep active Weaves scoped to a room or puzzle island
-and bind them on load, not once per frame.
+Bind prepares the schedule and reserves the outbox. One `begin_frame` and
+`loom` per frame need no heap allocations. Expose results you read every frame
+through `SignalOut`: inspecting a deferred choice intermediate with
+`get_port_checked` can allocate a temporary buffer.
 
 ## Stability and continuation snapshots
 
-Wyrd 0.7 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
+Wyrd 0.8 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
 patch releases preserve the public Rust API unless the changelog calls out a
 required correction.
 
@@ -107,8 +108,9 @@ The [`wyrd::examples`](https://docs.rs/wyrd-for-games/latest/wyrd/examples/) mod
 foundations, Tier B first Weaves, Tier C game-logic patterns, and Tier D chamber composition. Each
 named lesson is human-readable Rustdoc backed by a complete, compile-checked doctest. Tier D
 combines host-owned observations into a latched gate, continuous mover target, and edge-triggered
-room-transition request. With `declarations`, Tier E shows how to reuse a route pattern, price
-deliveries from a table, and restore a timed lock without repeating its command.
+room-transition request. With `declarations`,
+[Tier E](https://docs.rs/wyrd-for-games/latest/wyrd/examples/tier_e/) shows how to reuse a route
+pattern, price deliveries from a table, and restore a timed lock without repeating its command.
 
 ```bash
 cargo test -p wyrd-for-games --doc --no-default-features \

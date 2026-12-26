@@ -108,5 +108,4 @@
 //! targets, performs movement and collision, handles the transition request,
 //! and persists whatever progress the game design requires.
 //!
-//! You have completed the tiered examples. Return to the [`examples`](crate::examples)
-//! index or continue into the API reference.
+//! Next: [D02: Checkpoints and authored starting state](super::d02_checkpoints_and_presets).
