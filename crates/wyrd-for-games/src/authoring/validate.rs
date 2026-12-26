@@ -59,6 +59,32 @@ impl Default for Budget {
     }
 }
 
+impl Budget {
+    /// Allow a host-authored AI graph up to Wyrd's representation limits.
+    ///
+    /// The default limits on knots, threads, depth and fan-out become warnings
+    /// in [`validate_report`]. The delay limit and structural checks still apply.
+    /// Set this on [`crate::BindOpts`] or [`crate::CompileOpts`] only when the
+    /// host controls the topology. Keep a bounded budget for imported graphs.
+    ///
+    /// This does not reserve space for a maximum-size graph or limit how often
+    /// a host evaluates it. Command capacity is a separate host option.
+    pub fn trusted_ai() -> Self {
+        let defaults = Self::default();
+        Self {
+            max_knots: u16::MAX,
+            max_threads: u16::MAX,
+            soft_knots: defaults.max_knots,
+            soft_threads: defaults.max_threads,
+            max_chain_depth: u16::MAX,
+            soft_chain_depth: defaults.max_chain_depth,
+            max_fan_out: u16::MAX,
+            soft_fan_out: defaults.max_fan_out,
+            max_delay_path_sum: defaults.max_delay_path_sum,
+        }
+    }
+}
+
 /// Soft-limit warning; graph remains valid for bind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

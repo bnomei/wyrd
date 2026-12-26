@@ -266,6 +266,57 @@ fn both_timer_modes_bind_into_runtime_dispatch() {
 }
 
 #[test]
+fn trusted_ai_accepts_large_policies_without_relaxing_default_or_delay_limits() {
+    let graph = Weave::compose("campaign", |c| {
+        let cost = c.count_constant("cost", 3)?;
+        let mut total = c.count_constant("opening", 1)?;
+        for i in 0..256 {
+            total = c.calc(format!("step-{i}"), CalcOp::Add, &total, &cost)?;
+        }
+        c.signal_out("result", "total", &total)
+    })
+    .unwrap();
+    assert!(matches!(
+        wyrd::validate(&graph, &Budget::default()),
+        Err(ValidationError::BudgetExceeded {
+            metric: "knots",
+            limit: 256,
+            ..
+        })
+    ));
+    let budget = Budget::trusted_ai();
+    let report = wyrd::validate_report(&graph, &budget).unwrap();
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| matches!(w, wyrd::BudgetWarning::SoftThreads { soft: 512, .. })));
+
+    let delayed = Weave::compose("late", |c| {
+        let input = c.bool_input("ready")?;
+        c.delay("wait", 33, &input)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        wyrd::validate(&delayed, &budget),
+        Err(ValidationError::BudgetExceeded {
+            metric: "delay path sum",
+            limit: 32,
+            ..
+        })
+    ));
+
+    let opts = BindOpts {
+        budget,
+        ..BindOpts::default()
+    };
+    let mut runtime = Runtime::bind(graph, opts).unwrap();
+    runtime.begin_frame(HostTime { tick: 1 });
+    runtime.loom();
+    assert_eq!(runtime.outbox().signals()[0].value, from_count(769));
+}
+
+#[test]
 fn bind_wraps_budget_validation_with_the_weave_id() {
     let mut builder = Weave::builder("over-budget").expect("valid weave id");
     builder

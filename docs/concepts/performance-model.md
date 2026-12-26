@@ -43,8 +43,17 @@ The default graph budget rejects more than 256 knots or 512 threads and reports 
 `BindOpts::budget` lets a host choose stricter or measured limits, while
 `BindOpts::max_emits_per_tick` defaults to eight emitted commands and reports dropped emits.
 
-Treat those limits as game safety and frame-budget guardrails. Raise them only after measuring a
-representative loaded graph on the target hardware.
+For a decision graph whose structure ships in the game binary, set `budget: Budget::trusted_ai()`
+in `BindOpts` or `CompileOpts`. `validate_report` then warns where the default budget would
+reject the topology: above 256 knots, 512 threads, depth 16 or fan-out 8. The graph still has
+to fit the 16-bit representation (65,535 knots and 65,535 threads), pass structural validation
+and respect the 32-tick delay path and aggregate delay storage limits. Keep the default or a
+tighter budget for external graphs. A host can feed player data to a trusted graph without
+letting that data define the graph.
+
+Binding sizes storage from the actual graph. The preset does not buy extra searches or commands
+for an opponent. Measure a full decision on the target hardware, including how many candidates
+the host evaluates, before increasing the work per turn.
 
 ## What “no allocation on the hot path” means
 
