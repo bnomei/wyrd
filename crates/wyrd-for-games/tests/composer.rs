@@ -357,20 +357,31 @@ fn last_uses_source_order_not_value_or_label_order() {
     ];
     let weave = Weave::compose("ordered", |c| {
         let fallback = c.count_constant("default", 11)?;
+        let no_row = c.count_constant("no-row", -1)?;
         let mut inputs = Vec::new();
-        for (label, value) in choices {
+        for (i, (label, value)) in choices.into_iter().enumerate() {
             inputs.push((
                 label,
                 c.bool_input(label)?,
                 c.count_constant(format!("{label}-value"), value)?,
+                c.count_constant(format!("{label}-index"), i as i32)?,
             ));
         }
-        let rows: Vec<_> = inputs
+        let mut rows: Vec<_> = inputs
             .iter()
-            .map(|(label, bit, value)| (*label, bit, value))
+            .map(|(label, bit, value, _)| (*label, bit, value))
+            .collect();
+        let indices: Vec<_> = inputs
+            .iter()
+            .map(|(label, bit, _, index)| (*label, bit, index))
             .collect();
         let result = c.last("choose", &fallback, &rows)?;
+        let index = c.last("index", &no_row, &indices)?;
+        rows.reverse();
+        let first = c.last("first", &fallback, &rows)?;
         c.signal_out("value-out", "value", &result.out)?;
+        c.signal_out("index-out", "index", &index.out)?;
+        c.signal_out("first-out", "first", &first.out)?;
         c.signal_out("matched-out", "matched", &result.matched)
     })
     .unwrap();
@@ -383,26 +394,39 @@ fn last_uses_source_order_not_value_or_label_order() {
     let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
     for mask in 0..256 {
         rt.begin_frame(HostTime { tick: mask });
-        let mut expected = None;
+        let mut first = None;
+        let mut last = None;
         for (i, (label, value)) in choices.iter().enumerate() {
             let sense = rt.sense_id(label).unwrap();
             let active = mask & (1 << i) != 0;
             if active {
-                expected = Some(*value);
+                first.get_or_insert(*value);
+                last = Some((*value, i as i32));
             }
             rt.port_writer()
                 .set_sense(sense, if active { ONE } else { ZERO })
                 .unwrap();
         }
         rt.loom();
+        let (value, index) = last.unwrap_or((11, -1));
         assert_eq!(
             signal_out_value(&rt, "value"),
-            from_count(expected.unwrap_or(11)),
+            from_count(value),
+            "mask {mask}"
+        );
+        assert_eq!(
+            signal_out_value(&rt, "index"),
+            from_count(index),
+            "mask {mask}"
+        );
+        assert_eq!(
+            signal_out_value(&rt, "first"),
+            from_count(first.unwrap_or(11)),
             "mask {mask}"
         );
         assert_eq!(
             signal_out_truthy(&rt, "matched"),
-            expected.is_some(),
+            last.is_some(),
             "mask {mask}"
         );
     }
