@@ -5,8 +5,8 @@ mod common;
 
 use common::{signal_out_truthy, signal_out_value};
 use wyrd::{
-    from_count, from_level, pattern, validate, weave, BindOpts, Budget, BuildError, CalcOp,
-    CompareOp, ComposeError, FlagPriority, HostTime, KnotKind, Level, LevelWire, Runtime,
+    from_count, from_level, pattern, port_slot, validate, weave, BindOpts, Budget, BuildError,
+    CalcOp, CompareOp, ComposeError, FlagPriority, HostTime, KnotKind, Level, LevelWire, Runtime,
     SignalDomain, TimerMode, Weave, ONE, ZERO,
 };
 
@@ -406,6 +406,21 @@ fn last_uses_source_order_not_value_or_label_order() {
             "mask {mask}"
         );
     }
+
+    // All rows matched. The first row still exposes 42 even though the last
+    // one won with zero. A checkpoint must keep both values independently.
+    let first = rt.required_knot("choose/row/z").unwrap();
+    let slot = port_slot(&KnotKind::Select, "out").unwrap();
+    let checkpoint = rt.snapshot();
+    rt.set_port_checked(first, slot, from_count(-9)).unwrap();
+    assert_eq!(rt.get_port_checked(first, slot), Ok(from_count(-9)));
+    rt.restore(&checkpoint).unwrap();
+    assert_eq!(rt.get_port_checked(first, slot), Ok(from_count(42)));
+    let output = rt.required_knot("value-out").unwrap();
+    assert_eq!(
+        rt.get_port_checked(output, wyrd::PortSlot::new(0)),
+        Ok(ZERO)
+    );
 }
 
 #[test]
@@ -526,4 +541,115 @@ fn grouped_last_fits_the_default_budget_with_sixty_three_rows() {
     rt.loom();
     assert_eq!(signal_out_value(&rt, "value"), from_count(32));
     assert!(signal_out_truthy(&rt, "matched"));
+}
+
+/// Compare a plain scan to choices spanning multiple mask words and both
+/// sides of the scan size limit. The first fact comes from a latch.
+#[test]
+fn wide_choices_match_a_plain_scan() {
+    for count in [3, 40, 70, 130, 512, 513] {
+        let labels: Vec<String> = (0..count).map(|i| format!("r{i}")).collect();
+        let weave = Weave::compose("wide", |c| {
+            let fallback = c.count_constant("default", -1)?;
+            let mut facts = Vec::new();
+            for i in 0..count {
+                facts.push(c.bool_input(format!("fact-{i}"))?);
+            }
+            let mut inputs = Vec::new();
+            let unset = c.not("unset", &facts[0])?;
+            let (set, reset) = (Some(&facts[0]), Some(&unset));
+            facts[0] = c.flag("latch", FlagPriority::SetWins, set, reset, None)?;
+            for i in 0..count {
+                let pair = [&facts[i], &facts[(i + 1) % count]];
+                inputs.push((
+                    match i % 5 {
+                        0 => c.any(&format!("any-{i}"), &pair)?,
+                        1 => {
+                            let both = c.and(format!("both-{i}"), pair[0], pair[1])?;
+                            c.and(format!("again-{i}"), &both, pair[0])?
+                        }
+                        _ => c.all(&format!("all-{i}"), &pair)?,
+                    },
+                    c.count_constant(format!("value-{i}"), i as i32)?,
+                ));
+            }
+            let rows: Vec<_> = labels
+                .iter()
+                .zip(&inputs)
+                .map(|(label, (condition, value))| (label.as_str(), condition, value))
+                .collect();
+            let result = c.last("choose", &fallback, &rows)?;
+            c.signal_out("value-out", "value", &result.out)?;
+            c.signal_out("matched-out", "matched", &result.matched)
+        })
+        .unwrap();
+        let opts = BindOpts {
+            budget: Budget {
+                max_knots: u16::MAX,
+                max_threads: u16::MAX,
+                max_fan_out: u16::MAX,
+                max_chain_depth: u16::MAX,
+                ..Budget::default()
+            },
+            ..BindOpts::default()
+        };
+        let mut rt = Runtime::bind(weave, opts).unwrap();
+        let senses: Vec<_> = (0..count)
+            .map(|i| rt.sense_id(&format!("fact-{i}")).unwrap())
+            .collect();
+        let out = port_slot(&KnotKind::Select, "out").unwrap();
+        // Finish with adjacent pairs to isolate matches far apart in the table.
+        let mut noise = 0x9e37_79b9_u32;
+        for frame in 0..40 {
+            let facts: Vec<bool> = (0..count)
+                .map(|i| {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    if frame < 20 {
+                        noise >> 28 < frame
+                    } else {
+                        i == (frame as usize * 31) % count || i == (frame as usize * 31 + 1) % count
+                    }
+                })
+                .collect();
+            rt.begin_frame(HostTime {
+                tick: u64::from(frame),
+            });
+            for (&sense, &fact) in senses.iter().zip(&facts) {
+                let value = if fact { ONE } else { ZERO };
+                rt.port_writer().set_sense(sense, value).unwrap();
+            }
+            rt.loom();
+            let holds = |i: usize| {
+                let (a, b) = (facts[i], facts[(i + 1) % count]);
+                if i % 5 == 0 {
+                    a || b
+                } else {
+                    a && b
+                }
+            };
+            let last = (0..count).rev().find(|&i| holds(i));
+            let expected = last.map_or(-1, |i| i as i32);
+            assert_eq!(
+                signal_out_value(&rt, "value"),
+                from_count(expected),
+                "{count} rows, frame {frame}"
+            );
+            assert_eq!(signal_out_truthy(&rt, "matched"), last.is_some());
+            // Rows select in groups of four after the fallback. A group starts
+            // from its first value, whether or not that row holds.
+            if frame % 8 == 0 {
+                for i in (0..count).filter(|i| (i + 1) % 4 != 0) {
+                    let start = (i + 1) / 4 * 4;
+                    let inside = (start..=i).rev().find(|&row| holds(row));
+                    let row = inside.map_or(start as i32 - 1, |row| row as i32);
+                    let knot = rt.knot_id(&format!("choose/row/{}", labels[i])).unwrap();
+                    assert_eq!(
+                        rt.get_port_checked(knot, out),
+                        Ok(from_count(row)),
+                        "{count} rows, frame {frame}, row {i}"
+                    );
+                }
+            }
+        }
+    }
 }

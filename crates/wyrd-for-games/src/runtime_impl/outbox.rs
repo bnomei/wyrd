@@ -75,10 +75,7 @@ impl PortWriter<'_> {
     /// A rejected write leaves the previous value in place.
     #[inline]
     pub fn set_sense(&mut self, id: SenseId, value: Signal) -> Result<(), HandleError> {
-        if id.owner != self.owner {
-            return Err(HandleError::ForeignRuntime { handle: "sense" });
-        }
-        let i = usize::from(id.index);
+        let i = self.owned_index(id)?;
         let Some(&Some(domain)) = self.sense_domains.get(i) else {
             return Err(HandleError::InvalidSense { sense: id });
         };
@@ -87,6 +84,26 @@ impl PortWriter<'_> {
         }
         self.sense_values[i] = value;
         Ok(())
+    }
+
+    /// Write a generated Bool field as [`ZERO`] or [`ONE`]. Both encodings
+    /// are valid in every domain, so only handle ownership needs checking.
+    /// Keep the argument typed: arbitrary signals must pass [`Self::set_sense`].
+    #[cfg(feature = "declarations")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_bool(&mut self, id: SenseId, value: bool) -> Result<(), HandleError> {
+        let i = self.owned_index(id)?;
+        self.sense_values[i] = crate::foundation::from_bool(value);
+        Ok(())
+    }
+
+    #[inline]
+    fn owned_index(&self, id: SenseId) -> Result<usize, HandleError> {
+        if id.owner != self.owner {
+            return Err(HandleError::ForeignRuntime { handle: "sense" });
+        }
+        Ok(usize::from(id.index))
     }
 }
 

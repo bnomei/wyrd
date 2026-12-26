@@ -44,6 +44,20 @@ pub fn is_truthy(s: Signal) -> bool {
     s != ZERO
 }
 
+/// Encode a Boolean as exactly [`ZERO`] or [`ONE`] for bitwise gates and choice masks.
+/// The true encoding is `1.0` for f32 and `1 << 16` for Q16, unlike a whole count of one.
+#[inline]
+pub fn from_bool(value: bool) -> Signal {
+    #[cfg(feature = "signal-f32")]
+    {
+        f32::from_bits(u32::from(value) * ONE.to_bits())
+    }
+    #[cfg(feature = "signal-i32")]
+    {
+        i32::from(value) * ONE
+    }
+}
+
 /// Whole count into Signal bits (not Q-scaled on i32).
 #[inline]
 pub fn from_count(n: i32) -> Signal {

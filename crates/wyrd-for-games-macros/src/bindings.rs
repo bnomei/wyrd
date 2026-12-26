@@ -79,24 +79,22 @@ impl Graph {
             let handle = format_ident!("__sense_{}", name);
             handles.extend(quote!(#handle: __wyrd::SenseId,));
             resolve.extend(quote!(#handle: runtime.required_sense(#key)?,));
-            let value = if domain == "Bool" {
-                quote!(if senses.#name { __wyrd::ONE } else { __wyrd::ZERO })
+            writes.extend(if domain == "Bool" {
+                quote!(writer.set_bool(self.#handle, senses.#name)?;)
             } else if domain == "Count" {
-                quote!(__wyrd::from_count(senses.#name))
+                quote!(writer.set_sense(self.#handle, __wyrd::from_count(senses.#name))?;)
             } else {
-                quote!(senses.#name)
-            };
-            writes.extend(quote!(writer.set_sense(self.#handle, #value)?;));
+                quote!(writer.set_sense(self.#handle, senses.#name)?;)
+            });
         }
         for Field { name, domain } in &self.outputs {
             let key = super::output_id(name);
             let handle = format_ident!("__signal_{}", name);
             handles.extend(quote!(#handle: __wyrd::runtime::KnotHandle,));
             resolve.extend(quote!(#handle: runtime.required_knot(#key)?,));
-            // A SignalOut's only slot is its input. Read it by dense handle,
-            // independently of the order in which the outbox was populated.
-            let value =
-                quote!(self.runtime.get_port_checked(self.#handle, __wyrd::PortSlot::new(0))?);
+            // Read by dense handle, independently of the order in which the
+            // outbox was populated.
+            let value = quote!(self.runtime.signal_input(self.#handle)?);
             let decoded = if domain == "Bool" {
                 quote!(__wyrd::is_truthy(#value))
             } else if domain == "Count" {
@@ -181,8 +179,9 @@ impl Graph {
                     #writes
                     Ok(())
                 }
-                /// Read output ports without advancing state or draining the outbox.
-                /// Call after `loom` to see the current sample's results.
+                /// Read the last settled outputs without advancing state or draining the outbox.
+                /// Sampling alone leaves these values unchanged. Restoring a checkpoint
+                /// makes its outputs readable immediately, even with an empty outbox.
                 #vis fn signals(&self) -> ::core::result::Result<Signals, __wyrd::HandleError> {
                     Ok(Signals { #reads })
                 }

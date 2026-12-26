@@ -6,25 +6,43 @@ entire game.
 
 ## The contract
 
-`Runtime::bind` turns a validated `Weave` into a list of evaluation steps in topological order.
-Each step stores its source ports in input order and the operation to run, including the width of
-each Boolean gate. Binding also interns host paths and commands and allocates storage for state,
-the outbox and delays. The runtime can then read each input directly without walking an edge list.
+`Runtime::bind` turns a validated `Weave` into an execution schedule. The runtime keeps output
+values in a dense array. Where dependencies allow, it evaluates several knots with the same
+operation in one loop. A chain that alternates operations can still pay for a separate dispatch
+at every knot. Binding also interns host paths and commands and reserves storage for state,
+the outbox and delays.
 
 Each later `Runtime::loom()` performs one deterministic pass over that bound DAG:
 
 ```text
-seed senses / OnStart → gather inbound values
-→ evaluate topological order → append SignalOut and EmitCommand results
+copy senses / OnStart → settle the schedule
+→ append SignalOut and EmitCommand results in topological order
 ```
 
-The first pass zeroes unwired inputs and writes constant outputs. Later passes reuse those
-values unless `set_port_checked` or `restore` has written to port storage. In that case the
-next pass resets the fixed ports before any knot reads them.
+Constants and unwired inputs keep their places in the array, so no pass rewrites them. Random
+knots share one stream and always draw in topological order.
 
 The per-tick work therefore grows with the active graph and its effects, rather than with string
 lookups or topology construction. It is a full settle, not a dirty-node incremental evaluator.
 Bind at setup or room load; do not rebuild a Weave every frame.
+
+### Ordered choices share work across rows
+
+`last` and `last from` build ordinary gates and `Select` knots. Bind recognizes groups of 3 to
+512 rows, including equivalent hand-wired graphs. Larger tables and shared intermediate results
+can split a choice into smaller groups. This limit applies to the optimization only. Validation
+still counts the full graph against its budgets.
+
+For example, a false `loaded` fact rules out every rate that requires cargo. A scan uses one
+bit per row to eliminate those rates together. It starts with the last row in source order and
+stops at the first machine word containing a match. Each word tests the distinct facts in the
+group. The winning row supplies both a value and a match bit, so a zero rate can beat a nonzero
+one. Timers, commands and random draws still run even if their values lose the choice.
+
+Expose any value you need every frame through `SignalOut`. **Reading a deferred intermediate
+with `get_port_checked` allocates** a temporary buffer and reconstructs the skipped operations
+from the last settle. It does not advance state. A checkpoint also reconstructs these ports;
+`snapshot_into` can reuse the buffer across frames.
 
 ## Why that matters for game rules
 
@@ -48,9 +66,11 @@ representative loaded graph on the target hardware.
 
 ## What “no allocation on the hot path” means
 
-After bind, loom does not allocate graph topology. Delay storage and outbox capacity are prepared
-from the graph, and the runtime's `zero_alloc_loom` test checks that repeated settles do not grow
-those buffers.
+After bind, `begin_frame`, sense writes, one `loom` and reading the outbox need no allocations.
+Each stateless `eval` starts a new frame, so a hundred calls can share one host tick and reuse
+the same buffers. Calling `loom` repeatedly *without* `begin_frame` appends effects and can grow
+the outbox. The `zero_alloc_loom` test counts allocator calls while a choice settles, its outputs
+are read and `snapshot_into` refreshes a warm checkpoint.
 
 This is deliberately narrower than a global no-allocation promise. Your host can still allocate
 while sampling, applying effects, logging, building command vectors, running Bevy systems, or doing
@@ -75,7 +95,7 @@ Run the checked behaviour first:
 ```bash
 cargo test -p wyrd-for-games --test zero_alloc_loom
 cargo test -p wyrd-for-games --doc --no-default-features \
-  --features "std,signal-f32,serde-ron,serde-json,schema" --locked
+  --features "std,signal-f32,serde-ron,serde-json,schema,declarations" --locked
 ```
 
 Then run the benchmark families that match the question:

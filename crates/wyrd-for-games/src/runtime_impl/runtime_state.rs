@@ -546,6 +546,10 @@ impl Runtime {
     /// [`Runtime::begin_frame`]. Outbox effects are deliberately excluded;
     /// restore resumes stateful memory with an empty outbox.
     ///
+    /// Checkpoints contain every port in authored knot order, including
+    /// intermediate choice values that the regular settle pass skipped.
+    /// Reconstructing these values does not advance the graph.
+    ///
     /// # Examples
     ///
     /// ```
@@ -577,13 +581,15 @@ impl Runtime {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn snapshot(&self) -> RuntimeState {
+        let mut port_vals = Vec::new();
+        self.port_rows_into(&mut port_vals);
         RuntimeState {
             version: RUNTIME_STATE_FORMAT_VERSION,
             numeric_path: NumericPath::compiled(),
             fingerprint: self.runtime_fingerprint(),
             data: RuntimeStateData {
                 sense_values: self.sense_values.clone(),
-                port_vals: self.port_vals.clone(),
+                port_vals,
                 prev_in: self.prev_in.clone(),
                 prev_dec: self.prev_dec.clone(),
                 counter: self.counter.clone(),
@@ -604,12 +610,14 @@ impl Runtime {
     /// Every field is overwritten, so `state` may come from an incompatible
     /// runtime. Reuse is best-effort: buffers allocate when their retained
     /// capacity is too small and may retain a previous high-water capacity.
+    /// Choices can require temporary space in the port buffer. Reuse that
+    /// same snapshot across frames to keep the space available.
     pub fn snapshot_into(&self, state: &mut RuntimeState) {
         state.version = RUNTIME_STATE_FORMAT_VERSION;
         state.numeric_path = NumericPath::compiled();
         state.fingerprint = self.runtime_fingerprint();
         state.data.sense_values.clone_from(&self.sense_values);
-        state.data.port_vals.clone_from(&self.port_vals);
+        self.port_rows_into(&mut state.data.port_vals);
         state.data.prev_in.clone_from(&self.prev_in);
         state.data.prev_dec.clone_from(&self.prev_dec);
         state.data.counter.clone_from(&self.counter);
@@ -625,6 +633,8 @@ impl Runtime {
 
     /// Restore a compatible snapshot without changing runtime-local handles.
     ///
+    /// Saved port values are readable immediately, before the next settle.
+    /// The outbox starts empty so the host cannot reapply the saved frame.
     /// Every compatibility and shape check runs before any mutable runtime
     /// field is assigned, so a rejected restore leaves the runtime unchanged.
     ///
@@ -635,8 +645,7 @@ impl Runtime {
     pub fn restore(&mut self, state: &RuntimeState) -> Result<(), RestoreError> {
         self.validate_checkpoint(state)?;
         self.sense_values.copy_from_slice(&state.data.sense_values);
-        self.port_vals.copy_from_slice(&state.data.port_vals);
-        self.fixed_ports_dirty = true;
+        self.write_port_rows(&state.data.port_vals);
         self.prev_in.copy_from_slice(&state.data.prev_in);
         self.prev_dec.copy_from_slice(&state.data.prev_dec);
         self.counter.copy_from_slice(&state.data.counter);
@@ -802,9 +811,10 @@ impl Runtime {
     ) -> RuntimeStateReport {
         use crate::foundation::KnotKind;
         use crate::runtime_impl::kind_tag::KindTag;
-        // Reports visit knots by name, but delay offsets live in evaluation order.
+        // Reports visit knots by name. Scheduled steps carry the offsets
+        // assigned in authored knot order for the checkpoint's delay buffer.
         let mut delay_offsets = alloc::vec![0; self.plan.knots.len()];
-        for step in &self.plan.steps {
+        for step in &self.plan.schedule.steps {
             if let KindTag::Delay { offset, .. } = step.tag {
                 delay_offsets[usize::from(step.kid)] = usize::from(offset);
             }

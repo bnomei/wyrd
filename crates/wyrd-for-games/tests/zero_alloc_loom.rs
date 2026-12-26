@@ -1,11 +1,79 @@
-//! Steady-state loom buffer stability (bind-time preallocation).
+//! Pin the allocation boundary for one settle per frame on a warm runtime.
 //!
-//! After warmup, repeated loom does not grow outbox capacity or delay_buf length.
+//! Count calls on the test thread only. Other tests can allocate concurrently.
+//! Reading a deferred row for inspection is outside the host output path.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 
 use wyrd::SignalDomain;
 use wyrd::Weave;
 use wyrd::{BindOpts, Runtime};
-use wyrd::{HostTime, KnotKind, ONE};
+use wyrd::{HostTime, KnotKind, PortSlot, ONE, ZERO};
+
+thread_local!(static ALLOCATIONS: Cell<usize> = const { Cell::new(0) });
+
+struct Counting;
+
+// SAFETY: every call goes to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        System.dealloc(pointer, layout);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+#[test]
+fn a_warm_choice_never_allocates() {
+    let weave = Weave::compose("choice", |c| {
+        let fallback = c.count_constant("default", 0)?;
+        let mut inputs = Vec::new();
+        for i in 0..9 {
+            inputs.push((
+                format!("r{i}"),
+                c.bool_input(format!("b{i}"))?,
+                c.count_constant(format!("v{i}"), i)?,
+            ));
+        }
+        let rows: Vec<_> = inputs
+            .iter()
+            .map(|(label, bit, value)| (label.as_str(), bit, value))
+            .collect();
+        let choice = c.last("choose", &fallback, &rows)?;
+        c.signal_out("out", "out", &choice.out)?;
+        // Nothing consumes this knot; the host reads its port instead.
+        c.not("unmatched", &choice.matched).map(|_| ())
+    })
+    .unwrap();
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    let senses: Vec<_> = (0..9)
+        .map(|i| rt.sense_id(&format!("b{i}")).unwrap())
+        .collect();
+    let (out, unmatched) = (rt.knot_id("out").unwrap(), rt.knot_id("unmatched").unwrap());
+    rt.loom();
+    let mut checkpoint = rt.snapshot();
+
+    let before = ALLOCATIONS.with(Cell::get);
+    for tick in 0..64u64 {
+        rt.begin_frame(HostTime { tick });
+        for (i, &sense) in senses.iter().enumerate() {
+            let value = if tick >> (i % 6) & 1 == 1 { ONE } else { ZERO };
+            rt.port_writer().set_sense(sense, value).unwrap();
+        }
+        rt.loom();
+        rt.get_port_checked(out, PortSlot::new(0)).unwrap();
+        rt.get_port_checked(unmatched, PortSlot::new(1)).unwrap();
+        rt.snapshot_into(&mut checkpoint);
+    }
+    assert_eq!(ALLOCATIONS.with(Cell::get), before);
+}
 
 #[test]
 fn loom_steady_state_outbox_capacity_stable() {

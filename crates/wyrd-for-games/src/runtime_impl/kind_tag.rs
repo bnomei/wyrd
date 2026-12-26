@@ -1,13 +1,13 @@
 //! Specialize knot operations at bind time using their wiring and numeric mode.
 //!
-//! Tags encode Boolean gate width, optional wiring and numeric scaling so
-//! each settle can use fixed port slots. Zero-tick delays share the identity
+//! Operations encode Boolean gate width, numeric domain and scaling so each
+//! settle can use a fixed number of inputs. Zero-tick delays share the identity
 //! operation. Constants, SignalIn and OnStart bypass dispatch entirely.
 
 #[cfg(feature = "signal-i32")]
 use crate::foundation::signal::div_u64;
 use crate::foundation::{
-    CalcOp, CompareOp, FlagPriority, KnotKind, Signal, SignalDomain, TimerMode,
+    CalcOp, CompareOp, FlagPriority, KnotKind, PortSlot, Signal, SignalDomain, TimerMode,
 };
 
 /// Exact i32 affine-map execution plan built once at bind.
@@ -222,27 +222,236 @@ fn gcd_u32(mut lhs: u32, mut rhs: u32) -> u32 {
     lhs
 }
 
-/// Copyable dispatch tag — built once at bind.
+/// Stateless operation from 1 to 4 input values to one output.
 ///
-/// `repr(u8)` keeps the discriminant in its own byte. Folded into a field's niche, it
-/// would cost loom five more instructions per knot on Cortex-M7.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum KindTag {
-    Not,
+/// Loom settles consecutive knots with the same operation in one loop. The
+/// declaration order is the order in which ready runs settle, so operations
+/// that feed most others come first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PureOp {
+    Eq,
+    Ne,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    /// Any nonzero value to one.
     Truthy,
+    // Gates below read zero or one; bind puts `Truthy` in front of anything else.
+    Not,
     And2,
     And3,
     And4,
     Or2,
     Or3,
     Or4,
+    Xor,
+    Select,
+    AddCount,
+    AddLevel,
+    SubCount,
+    SubLevel,
+    MulCount,
+    MulLevel,
+    DivCount,
+    DivLevel,
+    AbsCount,
+    AbsLevel,
+    NegCount,
+    NegLevel,
+    SqrtCount,
+    SqrtLevel,
+    Clamp,
+    BoolToCount,
+    LevelToCount,
+    CountToLevel,
+    Identity,
+}
+
+impl PureOp {
+    /// Number of input values, including constants from the knot's parameters.
+    pub(crate) fn width(self) -> usize {
+        match self {
+            Self::And4 | Self::Or4 => 4,
+            Self::And3 | Self::Or3 | Self::Select | Self::Clamp => 3,
+            Self::Truthy
+            | Self::Not
+            | Self::AbsCount
+            | Self::AbsLevel
+            | Self::NegCount
+            | Self::NegLevel
+            | Self::SqrtCount
+            | Self::SqrtLevel
+            | Self::BoolToCount
+            | Self::LevelToCount
+            | Self::CountToLevel
+            | Self::Identity => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Bind-time classification for scheduling. Pure operations can run in a
+/// group or be deferred inside a choice. A step always runs during loom.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
+    /// Parameters fill the input slots after the first one when present.
+    Pure(PureOp, [Option<Signal>; 2]),
+    Step(KindTag),
+}
+
+impl Operation {
+    /// `None` for Constant, SignalIn and OnStart, which are seeded instead of evaluated.
+    /// `wired` reports whether an input slot has a thread.
+    pub(crate) fn from_kind(k: &KnotKind, wired: impl Fn(u8) -> bool) -> Option<Self> {
+        use SignalDomain::{Bool, Count, Level};
+        let pure = |op| Self::Pure(op, [None; 2]);
+        Some(match k {
+            KnotKind::Constant { .. } | KnotKind::SignalIn { .. } | KnotKind::OnStart => {
+                return None;
+            }
+            KnotKind::Not => pure(PureOp::Not),
+            // Validation restricts both gates to 1..=4.
+            KnotKind::And { arity: 1 } | KnotKind::Or { arity: 1 } => pure(PureOp::Truthy),
+            KnotKind::And { arity: 2 } => pure(PureOp::And2),
+            KnotKind::And { arity: 3 } => pure(PureOp::And3),
+            KnotKind::And { .. } => pure(PureOp::And4),
+            KnotKind::Or { arity: 2 } => pure(PureOp::Or2),
+            KnotKind::Or { arity: 3 } => pure(PureOp::Or3),
+            KnotKind::Or { .. } => pure(PureOp::Or4),
+            KnotKind::Xor => pure(PureOp::Xor),
+            KnotKind::Select => pure(PureOp::Select),
+            KnotKind::Compare { op, rhs_const, .. } => {
+                let op = match op {
+                    CompareOp::Eq => PureOp::Eq,
+                    CompareOp::Ne => PureOp::Ne,
+                    CompareOp::Lt => PureOp::Lt,
+                    CompareOp::Lte => PureOp::Lte,
+                    CompareOp::Gt => PureOp::Gt,
+                    CompareOp::Gte => PureOp::Gte,
+                };
+                Self::Pure(op, [*rhs_const, None])
+            }
+            KnotKind::Clamp { min, max, .. } => Self::Pure(PureOp::Clamp, [Some(*min), Some(*max)]),
+            KnotKind::Calc { domain, op } => match (op, domain) {
+                (CalcOp::Add, Count) => pure(PureOp::AddCount),
+                (CalcOp::Add, _) => pure(PureOp::AddLevel),
+                (CalcOp::Sub, Count) => pure(PureOp::SubCount),
+                (CalcOp::Sub, _) => pure(PureOp::SubLevel),
+                (CalcOp::Mul, Count) => pure(PureOp::MulCount),
+                (CalcOp::Mul, _) => pure(PureOp::MulLevel),
+                (CalcOp::Div, Count) => pure(PureOp::DivCount),
+                (CalcOp::Div, _) => pure(PureOp::DivLevel),
+            },
+            KnotKind::Abs { domain: Count } => pure(PureOp::AbsCount),
+            KnotKind::Abs { .. } => pure(PureOp::AbsLevel),
+            KnotKind::Neg { domain: Count } => pure(PureOp::NegCount),
+            KnotKind::Neg { .. } => pure(PureOp::NegLevel),
+            KnotKind::Sqrt { domain: Count } => pure(PureOp::SqrtCount),
+            KnotKind::Sqrt { .. } => pure(PureOp::SqrtLevel),
+            KnotKind::Convert { from, to } => match (from, to) {
+                (Bool, Count) => pure(PureOp::BoolToCount),
+                (Level | Count, Bool) => pure(PureOp::Truthy),
+                (Level, Count) => pure(PureOp::LevelToCount),
+                (Count, Level) => pure(PureOp::CountToLevel),
+                // Bool to Level and same-domain conversions preserve the bits.
+                _ => pure(PureOp::Identity),
+            },
+            KnotKind::Delay { ticks: 0 } => pure(PureOp::Identity),
+            KnotKind::RisingFromZero => Self::Step(KindTag::RisingFromZero),
+            KnotKind::FallingToZero => Self::Step(KindTag::FallingToZero),
+            KnotKind::Change => Self::Step(KindTag::Change),
+            KnotKind::Flag {
+                priority,
+                enable_toggle,
+            } => Self::Step(KindTag::Flag {
+                priority: *priority,
+                enable_toggle: *enable_toggle,
+            }),
+            KnotKind::Counter => Self::Step(KindTag::Counter),
+            KnotKind::Timer { mode, ticks } => match mode {
+                TimerMode::PulseHold => Self::Step(KindTag::TimerPulseHold { ticks: *ticks }),
+                TimerMode::FedCountdown => Self::Step(KindTag::TimerFedCountdown { ticks: *ticks }),
+            },
+            // Scheduling assigns a checked offset to each ring.
+            KnotKind::Delay { ticks } => Self::Step(KindTag::Delay {
+                ticks: *ticks,
+                offset: 0,
+            }),
+            KnotKind::Map {
+                domain,
+                in_min,
+                in_max,
+                out_min,
+                out_max,
+                ..
+            } => Self::Step(KindTag::map_precomputed(
+                *domain, *in_min, *in_max, *out_min, *out_max,
+            )),
+            KnotKind::Digitize {
+                domain,
+                steps,
+                in_min,
+                in_max,
+                out_min,
+                out_max,
+                ..
+            } => Self::Step(KindTag::digitize_precomputed(
+                *domain, *steps, *in_min, *in_max, *out_min, *out_max,
+            )),
+            KnotKind::Threshold {
+                high,
+                low,
+                use_hysteresis,
+                ..
+            } => Self::Step(KindTag::Threshold {
+                high: *high,
+                low: *low,
+                use_hysteresis: *use_hysteresis,
+            }),
+            KnotKind::Random {
+                domain,
+                require_gate,
+            } => match domain {
+                SignalDomain::Count => Self::Step(KindTag::RandomCount {
+                    require_gate: *require_gate,
+                    min_wired: wired(0),
+                    max_wired: wired(1),
+                }),
+                _ => Self::Step(KindTag::RandomLevel {
+                    require_gate: *require_gate,
+                    min_wired: wired(0),
+                    max_wired: wired(1),
+                }),
+            },
+            KnotKind::SignalOut { .. } => Self::Step(KindTag::SignalOut),
+            KnotKind::EmitCommand { .. } => Self::Step(KindTag::EmitCommand {
+                enable_wired: wired(1),
+            }),
+        })
+    }
+
+    /// Whether the operation depends on canonical Bool bits. A delay can
+    /// restore a noncanonical truthy word, so bind normalizes these inputs
+    /// without changing the value a host reads from the delay itself.
+    pub(crate) fn reads_bit(self, input: PortSlot) -> bool {
+        use PureOp::{And2, And3, And4, Not, Or2, Or3, Or4, Select, Xor};
+        match self {
+            Self::Pure(Not | And2 | And3 | And4 | Or2 | Or3 | Or4 | Xor, _) => true,
+            Self::Pure(Select, _) => input == PortSlot::new(0),
+            _ => false,
+        }
+    }
+}
+
+/// Dispatch tag for a knot with state, effects or a bind-time arithmetic plan.
+///
+/// `repr(u8)` gives the dispatch loop a dedicated discriminant byte rather
+/// than requiring it to decode a variant from a payload field.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum KindTag {
     RisingFromZero,
-    Compare {
-        op: CompareOp,
-        /// Domain-encoded authored fallback (`None` → wire rhs).
-        rhs_const: Option<Signal>,
-    },
     Flag {
         priority: FlagPriority,
         enable_toggle: bool,
@@ -258,30 +467,6 @@ pub(crate) enum KindTag {
     Delay {
         ticks: u16,
         offset: u16,
-    },
-    /// Split Calc ops into dedicated tags so hot chains monomorphize the op.
-    CalcAdd {
-        domain: SignalDomain,
-    },
-    CalcSub {
-        domain: SignalDomain,
-    },
-    CalcMulLevel,
-    CalcMulCount,
-    CalcDivLevel,
-    CalcDivCount,
-    /// `b` is a Constant resolved at bind (common Div-by-ONE pattern).
-    CalcDivLevelConst {
-        divisor: Signal,
-    },
-    CalcDivCountConst {
-        divisor: Signal,
-    },
-    Abs {
-        domain: SignalDomain,
-    },
-    Neg {
-        domain: SignalDomain,
     },
     /// Linear map with bind-time arithmetic plan.
     Map {
@@ -302,7 +487,6 @@ pub(crate) enum KindTag {
         #[cfg(feature = "signal-i32")]
         plan: I32MapPlan,
     },
-    Select,
     /// Precomputed at bind so loom does not re-derive spans/scales each tick.
     Digitize {
         #[cfg(feature = "signal-f32")]
@@ -342,19 +526,8 @@ pub(crate) enum KindTag {
         min_wired: bool,
         max_wired: bool,
     },
-    SqrtLevel,
-    SqrtCount,
-    Identity,
-    ConvertBoolToCount,
-    ConvertLevelToCount,
-    ConvertCountToLevel,
-    Xor,
     FallingToZero,
     Change,
-    Clamp {
-        min: Signal,
-        max: Signal,
-    },
     SignalOut,
     /// An unwired enable means always enabled, even though its port holds zero.
     EmitCommand {
@@ -363,130 +536,12 @@ pub(crate) enum KindTag {
 }
 
 impl KindTag {
-    /// `None` for Constant, SignalIn and OnStart, which are seeded instead of evaluated.
-    /// `wired` reports whether an input slot has a thread.
-    pub(crate) fn from_kind(k: &KnotKind, wired: impl Fn(u8) -> bool) -> Option<Self> {
-        Some(match k {
-            KnotKind::Constant { .. } | KnotKind::SignalIn { .. } | KnotKind::OnStart => {
-                return None;
-            }
-            KnotKind::Not => KindTag::Not,
-            // Validation restricts both gates to 1..=4. Resolve the output slot here.
-            KnotKind::And { arity: 1 } | KnotKind::Or { arity: 1 } => KindTag::Truthy,
-            KnotKind::And { arity: 2 } => KindTag::And2,
-            KnotKind::And { arity: 3 } => KindTag::And3,
-            KnotKind::And { .. } => KindTag::And4,
-            KnotKind::Or { arity: 2 } => KindTag::Or2,
-            KnotKind::Or { arity: 3 } => KindTag::Or3,
-            KnotKind::Or { .. } => KindTag::Or4,
-            KnotKind::RisingFromZero => KindTag::RisingFromZero,
-            KnotKind::Compare { op, rhs_const, .. } => KindTag::Compare {
-                op: *op,
-                rhs_const: *rhs_const,
-            },
-            KnotKind::Flag {
-                priority,
-                enable_toggle,
-            } => KindTag::Flag {
-                priority: *priority,
-                enable_toggle: *enable_toggle,
-            },
-            KnotKind::Counter => KindTag::Counter,
-            KnotKind::Timer { mode, ticks } => match mode {
-                TimerMode::PulseHold => KindTag::TimerPulseHold { ticks: *ticks },
-                TimerMode::FedCountdown => KindTag::TimerFedCountdown { ticks: *ticks },
-            },
-            KnotKind::Delay { ticks: 0 } => KindTag::Identity,
-            // Bind assigns a checked offset to each nonempty ring.
-            KnotKind::Delay { ticks } => KindTag::Delay {
-                ticks: *ticks,
-                offset: 0,
-            },
-            KnotKind::Calc { domain, op } => match (op, domain) {
-                (CalcOp::Add, domain) => KindTag::CalcAdd { domain: *domain },
-                (CalcOp::Sub, domain) => KindTag::CalcSub { domain: *domain },
-                (CalcOp::Mul, SignalDomain::Count) => KindTag::CalcMulCount,
-                (CalcOp::Mul, _) => KindTag::CalcMulLevel,
-                (CalcOp::Div, SignalDomain::Count) => KindTag::CalcDivCount,
-                (CalcOp::Div, _) => KindTag::CalcDivLevel,
-            },
-            KnotKind::Abs { domain } => KindTag::Abs { domain: *domain },
-            KnotKind::Neg { domain } => KindTag::Neg { domain: *domain },
-            KnotKind::Map {
-                domain,
-                in_min,
-                in_max,
-                out_min,
-                out_max,
-                ..
-            } => KindTag::map_precomputed(*domain, *in_min, *in_max, *out_min, *out_max),
-            KnotKind::Select => KindTag::Select,
-            KnotKind::Digitize {
-                domain,
-                steps,
-                in_min,
-                in_max,
-                out_min,
-                out_max,
-                ..
-            } => {
-                KindTag::digitize_precomputed(*domain, *steps, *in_min, *in_max, *out_min, *out_max)
-            }
-            KnotKind::Threshold {
-                high,
-                low,
-                use_hysteresis,
-                ..
-            } => KindTag::Threshold {
-                high: *high,
-                low: *low,
-                use_hysteresis: *use_hysteresis,
-            },
-            KnotKind::Random {
-                domain,
-                require_gate,
-            } => match domain {
-                SignalDomain::Count => KindTag::RandomCount {
-                    require_gate: *require_gate,
-                    min_wired: wired(0),
-                    max_wired: wired(1),
-                },
-                _ => KindTag::RandomLevel {
-                    require_gate: *require_gate,
-                    min_wired: wired(0),
-                    max_wired: wired(1),
-                },
-            },
-            KnotKind::Sqrt { domain } => match domain {
-                SignalDomain::Count => KindTag::SqrtCount,
-                _ => KindTag::SqrtLevel,
-            },
-            KnotKind::Xor => KindTag::Xor,
-            KnotKind::FallingToZero => KindTag::FallingToZero,
-            KnotKind::Change => KindTag::Change,
-            KnotKind::Clamp { min, max, .. } => KindTag::Clamp {
-                min: *min,
-                max: *max,
-            },
-            KnotKind::Convert { from, to } => match (from, to) {
-                (SignalDomain::Bool, SignalDomain::Count) => KindTag::ConvertBoolToCount,
-                (SignalDomain::Level | SignalDomain::Count, SignalDomain::Bool) => KindTag::Truthy,
-                (SignalDomain::Level, SignalDomain::Count) => KindTag::ConvertLevelToCount,
-                (SignalDomain::Count, SignalDomain::Level) => KindTag::ConvertCountToLevel,
-                // Bool to Level and same-domain conversions preserve the bits.
-                _ => KindTag::Identity,
-            },
-            KnotKind::SignalOut { .. } => KindTag::SignalOut,
-            KnotKind::EmitCommand { .. } => KindTag::EmitCommand {
-                enable_wired: wired(1),
-            },
-        })
-    }
-
-    pub(crate) fn calc_div_const(domain: SignalDomain, divisor: Signal) -> Self {
-        match domain {
-            SignalDomain::Count => KindTag::CalcDivCountConst { divisor },
-            _ => KindTag::CalcDivLevelConst { divisor },
+    /// Output values the knot writes to consecutive slots.
+    pub(crate) fn outputs(self) -> usize {
+        match self {
+            KindTag::Threshold { .. } => 3,
+            KindTag::SignalOut | KindTag::EmitCommand { .. } => 0,
+            _ => 1,
         }
     }
 
@@ -576,17 +631,17 @@ impl KindTag {
 
 #[cfg(test)]
 mod tests {
-    use super::KindTag;
+    use super::{Operation, PureOp};
     use crate::foundation::{KnotKind, SignalDomain};
 
     #[test]
     fn defensive_identity_conversion_is_preserved() {
         assert!(matches!(
-            KindTag::from_kind(
+            Operation::from_kind(
                 &KnotKind::convert(SignalDomain::Level, SignalDomain::Level),
                 |_| false
             ),
-            Some(KindTag::Identity)
+            Some(Operation::Pure(PureOp::Identity, _))
         ));
     }
 }

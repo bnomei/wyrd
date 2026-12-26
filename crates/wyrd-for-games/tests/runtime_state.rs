@@ -1,5 +1,8 @@
 //! Runtime snapshot continuation and compatibility contracts.
 
+mod common;
+
+use common::signal_out_value;
 use wyrd::{
     BindOpts, CompileOpts, CompiledWeave, FlagPriority, HostTime, KnotKind, PortSlot, RestoreError,
     Runtime, RuntimePreset, RuntimePresetEntry, Signal, SignalDomain, Weave, ONE, ZERO,
@@ -680,4 +683,72 @@ fn checkpoint_ron_diagnostics_identify_the_failed_operation() {
         error.to_string(),
         "runtime checkpoint RON serialization error: bad value"
     );
+}
+
+/// A one-tick delay that drives each kind of gate, directly and through a Select.
+fn delayed_gates() -> Runtime {
+    let weave = Weave::compose("delayed-gates", |c| {
+        let input = c.bool_input("input")?;
+        let (yes, no) = (c.bool_constant("yes", true)?, c.bool_constant("no", false)?);
+        let late = c.delay("delay", 1, &input)?;
+        let passed = c.select("passed", &yes, &no, &late)?;
+        for (id, wire) in [
+            ("not", c.not("a", &late)?),
+            ("and", c.and("b", &late, &yes)?),
+            ("or", c.or("c", &late, &no)?),
+            ("xor", c.xor("d", &late, &yes)?),
+            ("select", c.select("picked", &late, &no, &yes)?),
+            ("nested", c.and("e", &passed, &yes)?),
+        ] {
+            c.signal_out(format!("{id}-out"), id, &wire)?;
+        }
+        Ok(())
+    });
+    Runtime::bind(weave.unwrap(), BindOpts::default()).unwrap()
+}
+
+fn signals_by_path(rt: &Runtime) -> [Signal; 6] {
+    ["not", "and", "or", "xor", "select", "nested"].map(|path| signal_out_value(rt, path))
+}
+
+#[test]
+fn gates_follow_a_delayed_bit() {
+    let mut rt = delayed_gates();
+    let input = rt.sense_id("input").unwrap();
+    for (tick, sample) in [ONE, ZERO, ONE].into_iter().enumerate() {
+        rt.begin_frame(HostTime { tick: tick as u64 });
+        rt.port_writer().set_sense(input, sample).unwrap();
+        rt.loom();
+        let expected = if tick == 1 {
+            [ZERO, ONE, ONE, ZERO, ONE, ONE]
+        } else {
+            [ONE, ZERO, ZERO, ONE, ZERO, ZERO]
+        };
+        assert_eq!(signals_by_path(&rt), expected, "tick {tick}");
+    }
+}
+
+/// A checkpoint can carry any finite word in a delay ring. Gates still treat
+/// it as true, while the delay port shows it unchanged.
+#[cfg(feature = "serde-json")]
+#[test]
+fn gates_read_a_restored_fraction_as_true() {
+    use wyrd::{runtime_state_from_json, runtime_state_to_json};
+
+    let mut rt = delayed_gates();
+    rt.loom();
+    let text = runtime_state_to_json(&rt.snapshot()).unwrap();
+    let mut wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let fraction = wyrd::from_level(0.5);
+    #[cfg(feature = "signal-f32")]
+    let word = fraction.to_bits();
+    #[cfg(feature = "signal-i32")]
+    let word = fraction;
+    wire["delay_buf"] = serde_json::json!([word]);
+    rt.restore(&runtime_state_from_json(&wire.to_string()).unwrap())
+        .unwrap();
+    rt.loom();
+    assert_eq!(signals_by_path(&rt), [ZERO, ONE, ONE, ZERO, ONE, ONE]);
+    let delay = rt.knot_id("delay").unwrap();
+    assert_eq!(rt.get_port_checked(delay, PortSlot::new(1)), Ok(fraction));
 }

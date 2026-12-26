@@ -1,11 +1,11 @@
-//! Seeded Random knot.
+//! Seeded random draws, gate history and stream order across scheduled knots.
 
 mod common;
 
 use common::signal_out_value;
 use wyrd::SignalDomain;
 use wyrd::{BindOpts, CompileOpts, CompiledWeave, Runtime};
-use wyrd::{HostTime, KnotKind, Seed, ONE, ZERO};
+use wyrd::{CalcOp, HostTime, KnotKind, Seed, ONE, ZERO};
 use wyrd::{ValidationError, Weave};
 
 fn random_weave(require_gate: bool) -> Weave {
@@ -269,4 +269,47 @@ fn require_gate_without_wire_rejected() {
         b.build(),
         Err(ValidationError::UnconnectedRequired { .. })
     ));
+}
+
+/// Both knots draw from one stream, so the first in topological order must draw
+/// first even when its bounds take longer to settle.
+#[test]
+fn draws_follow_topological_order_whatever_feeds_them() {
+    let runtime = |derived: bool| {
+        let weave = Weave::compose("order", |c| {
+            let zero = c.level_constant("zero", 0.0)?;
+            // Two operations on zero, in a different order for each bound.
+            let (mut first, mut second) = (zero.clone(), zero.clone());
+            if derived {
+                first = c.calc("first-add", CalcOp::Add, &zero, &zero)?;
+                second = c.neg("second-neg", &zero)?;
+                first = c.neg("first-neg", &first)?;
+                second = c.calc("second-add", CalcOp::Add, &second, &zero)?;
+            }
+            first = c.random("first", false, Some(&first), None, None)?;
+            second = c.random("second", false, Some(&second), None, None)?;
+            c.signal_out("first-out", "first", &first)?;
+            c.signal_out("second-out", "second", &second)?;
+            Ok(())
+        });
+        let opts = BindOpts {
+            seed: Some(Seed(5)),
+            ..BindOpts::default()
+        };
+        Runtime::bind(weave.unwrap(), opts).unwrap()
+    };
+    let (mut direct, mut derived) = (runtime(false), runtime(true));
+    for tick in 0..8 {
+        for rt in [&mut direct, &mut derived] {
+            rt.begin_frame(HostTime { tick });
+            rt.loom();
+        }
+        let first = signal_out_value(&direct, "first");
+        assert_ne!(first, signal_out_value(&direct, "second"));
+        assert_eq!(signal_out_value(&derived, "first"), first);
+        assert_eq!(
+            signal_out_value(&derived, "second"),
+            signal_out_value(&direct, "second")
+        );
+    }
 }

@@ -1,39 +1,36 @@
-//! Settle a bound graph in one topological pass without allocating graph topology.
+//! Settle a bound graph in one deterministic pass without allocating graph topology.
 //!
-//! Restore dirty constants and unwired inputs before seeding SignalIn and
-//! OnStart. Each step gathers its input slots, updates knot state and makes
-//! outputs available to later steps. The port rows remain readable by the host.
+//! Seed `SignalIn` and `OnStart`, then execute the scheduled runs. A choice
+//! scan computes both the winning row and its match bit. Deferred runs can
+//! reconstruct intermediate ports from settled values without sampling again,
+//! advancing timers, drawing random values or appending effects.
 
-use crate::foundation::{
-    is_truthy, CompareOp, FlagPriority, KnotId, PortSlot, Signal, SignalDomain, ONE, ZERO,
-};
+#[cfg(any(test, feature = "signal-f32"))]
+use crate::foundation::SignalDomain;
+use crate::foundation::{from_bool, is_truthy, signal_ops, FlagPriority, Signal, ONE, ZERO};
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 
-use crate::runtime_impl::bind::{CompiledPlan, Inputs, Runtime, SenseSeed, Step, MAX_PORTS};
+use crate::runtime_impl::bind::{CompiledPlan, Runtime};
+use crate::runtime_impl::choice::WORD_BITS;
 use crate::runtime_impl::handles::{CmdId, HostPathId};
-use crate::runtime_impl::kind_tag::KindTag;
+use crate::runtime_impl::kind_tag::{KindTag, PureOp};
 use crate::runtime_impl::outbox::{Emit, SignalOutSample};
+use crate::runtime_impl::schedule::{Run, RunKind, ScanStep, Schedule, Step};
 
 impl Runtime {
     /// Advance knot state once and append the resulting signals and commands to the outbox.
     ///
     /// Call [`Self::begin_frame`] to clear the previous frame's effects. Calling
     /// `loom` again without it advances the graph again and shares the same emit cap.
+    /// Bind reserves outbox space for one pass. Accumulating multiple passes in a
+    /// single frame can grow the buffers.
     pub fn loom(&mut self) {
-        if self.fixed_ports_dirty {
-            for &idx in &self.plan.clear_port_idx {
-                self.port_vals[idx as usize] = ZERO;
-            }
-            for &(kid, value) in &self.plan.constants {
-                self.port_vals[usize::from(kid) * MAX_PORTS] = value;
-            }
-            self.fixed_ports_dirty = false;
-        }
         let mut state = LoomState {
             owner: self.owner,
             sense_values: &self.sense_values,
-            port_vals: &mut self.port_vals,
+            values: &mut self.values,
             prev_in: &mut self.prev_in,
             prev_dec: &mut self.prev_dec,
             counter: &mut self.counter,
@@ -48,6 +45,7 @@ impl Runtime {
             rng: &mut self.rng,
         };
         state.settle(&self.plan);
+        self.ports_written = false;
         // Phase 2 marks a completed loom pass; restore rejects checkpoints captured mid-settle.
         self.phase = 2;
     }
@@ -58,7 +56,7 @@ impl Runtime {
 struct LoomState<'a> {
     owner: usize,
     sense_values: &'a [Signal],
-    port_vals: &'a mut [Signal],
+    values: &'a mut [Signal],
     prev_in: &'a mut Vec<Signal>,
     prev_dec: &'a mut Vec<Signal>,
     counter: &'a mut Vec<i32>,
@@ -78,107 +76,61 @@ impl LoomState<'_> {
     // units, and every state access then goes through `LoomState` in memory.
     #[inline]
     fn settle(&mut self, plan: &CompiledPlan) {
-        for &seed in &plan.sense_seeds {
-            match seed {
-                SenseSeed::SignalIn { kid } => {
-                    let v = self.sense_values[usize::from(kid)];
-                    self.set_port_hot(kid, PortSlot::new(0), v);
-                }
-                SenseSeed::OnStart { kid } => {
-                    let ki = usize::from(kid);
-                    let v = if !self.on_start_done[ki] {
-                        self.on_start_done[ki] = true;
-                        ONE
-                    } else {
-                        ZERO
-                    };
-                    self.set_port_hot(kid, PortSlot::new(0), v);
-                }
+        let schedule = &plan.schedule;
+        let slots = &mut self.values[1..][..schedule.sense_ins.len()];
+        if schedule.sense_block {
+            let first = usize::from(schedule.sense_ins[0]);
+            slots.copy_from_slice(&self.sense_values[first..][..slots.len()]);
+        } else {
+            for (slot, &kid) in slots.iter_mut().zip(&schedule.sense_ins) {
+                *slot = self.sense_values[usize::from(kid)];
             }
         }
+        for &(kid, slot) in &schedule.on_starts {
+            let done = core::mem::replace(&mut self.on_start_done[usize::from(kid)], true);
+            self.values[slot as usize] = from_bool(!done);
+        }
 
-        for step in &plan.steps {
-            self.settle_step(plan, step);
+        for run in &schedule.runs[..schedule.loom_runs] {
+            if run.kind == RunKind::Steps {
+                for step in &schedule.steps[run.start as usize..][..run.len as usize] {
+                    self.settle_step(plan, step);
+                }
+            } else {
+                settle_run(self.values, schedule, run);
+            }
         }
     }
 
-    #[inline]
-    fn set_port_hot(&mut self, knot: KnotId, slot: PortSlot, value: Signal) {
-        self.port_vals[usize::from(knot) * MAX_PORTS + usize::from(slot)] = value;
-    }
-
-    /// Gather in slot order, including fixed zeros between wired inputs.
-    /// Optional ports use the tag's wiring flags to distinguish an absent
-    /// input from a connected input whose current value is zero.
+    /// Settle one knot outside a pure run. Unwired inputs read slot zero, so
+    /// tags record the optional wiring that must not look like a zero.
     #[inline]
     fn settle_step(&mut self, plan: &CompiledPlan, step: &Step) {
         let ki = usize::from(step.kid);
-        let base = ki * MAX_PORTS;
-        let (ports, in0) = match step.inputs {
-            Inputs::Unwired => (port_row(self.port_vals, base), ZERO),
-            Inputs::One(src) => gather(self.port_vals, base, src),
-            Inputs::Two(src) => gather(self.port_vals, base, src),
-            Inputs::Three(src) => gather(self.port_vals, base, src),
-            Inputs::Four(src) => gather(self.port_vals, base, src),
-        };
-        let boolean = |value| if value { ONE } else { ZERO };
-        match step.tag {
-            KindTag::Not => ports[1] = boolean(!is_truthy(in0)),
-            KindTag::Truthy => ports[1] = boolean(is_truthy(in0)),
-            KindTag::And2 => ports[2] = boolean(is_truthy(in0) & is_truthy(ports[1])),
-            KindTag::And3 => {
-                ports[3] = boolean(is_truthy(in0) & is_truthy(ports[1]) & is_truthy(ports[2]));
-            }
-            KindTag::And4 => {
-                ports[4] = boolean(
-                    is_truthy(in0)
-                        & is_truthy(ports[1])
-                        & is_truthy(ports[2])
-                        & is_truthy(ports[3]),
-                );
-            }
-            KindTag::Or2 => ports[2] = boolean(is_truthy(in0) | is_truthy(ports[1])),
-            KindTag::Or3 => {
-                ports[3] = boolean(is_truthy(in0) | is_truthy(ports[1]) | is_truthy(ports[2]));
-            }
-            KindTag::Or4 => {
-                ports[4] = boolean(
-                    is_truthy(in0)
-                        | is_truthy(ports[1])
-                        | is_truthy(ports[2])
-                        | is_truthy(ports[3]),
-                );
-            }
+        let out = step.out as usize;
+        let input = |values: &[Signal], port: usize| values[step.sources[port] as usize];
+        let in0 = input(self.values, 0);
+        self.values[out] = match step.tag {
             KindTag::RisingFromZero => {
-                let i = in0;
-                let prev = self.prev_in[ki];
-                let o = if !is_truthy(prev) && is_truthy(i) {
-                    ONE
-                } else {
-                    ZERO
-                };
-                self.prev_in[ki] = i;
-                ports[1] = o;
+                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                from_bool(!is_truthy(prev) & is_truthy(in0))
             }
-            KindTag::Compare { op, rhs_const } => {
-                let lhs = in0;
-                let rhs = match rhs_const {
-                    Some(c) => c,
-                    None => ports[1],
-                };
-                let o = if compare(op, lhs, rhs) { ONE } else { ZERO };
-                ports[2] = o;
+            KindTag::FallingToZero => {
+                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                from_bool(is_truthy(prev) & !is_truthy(in0))
+            }
+            KindTag::Change => {
+                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                from_bool(is_truthy(prev) != is_truthy(in0))
             }
             KindTag::Flag {
                 priority,
                 enable_toggle,
             } => {
-                let set_l = in0;
-                let reset_l = ports[1];
-                let toggle_l = ports[2];
-                let set = is_truthy(set_l);
-                let reset = is_truthy(reset_l);
-                let toggle = enable_toggle && !is_truthy(self.prev_in[ki]) && is_truthy(toggle_l);
+                let [in1, in2] = [1, 2].map(|port| input(self.values, port));
+                let set = is_truthy(in0);
+                let reset = is_truthy(in1);
+                let toggle = enable_toggle && !is_truthy(self.prev_in[ki]) && is_truthy(in2);
                 let mut st = self.flag[ki];
                 match priority {
                     FlagPriority::ResetWins => {
@@ -200,14 +152,13 @@ impl LoomState<'_> {
                         }
                     }
                 }
-                self.prev_in[ki] = toggle_l;
+                self.prev_in[ki] = in2;
                 self.flag[ki] = st;
-                ports[3] = if st { ONE } else { ZERO };
+                from_bool(st)
             }
             KindTag::Counter => {
                 let inc = in0;
-                let dec = ports[1];
-                let reset = ports[2];
+                let [dec, reset] = [1, 2].map(|port| input(self.values, port));
                 if is_truthy(reset) {
                     self.counter[ki] = 0;
                 }
@@ -219,113 +170,44 @@ impl LoomState<'_> {
                 }
                 self.prev_in[ki] = inc;
                 self.prev_dec[ki] = dec;
-                ports[3] = crate::from_count(self.counter[ki]);
+                crate::from_count(self.counter[ki])
             }
             KindTag::TimerPulseHold { ticks } => {
-                let start = in0;
-                let prev = self.prev_in[ki];
-                if !is_truthy(prev) && is_truthy(start) {
+                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                if !is_truthy(prev) && is_truthy(in0) {
                     self.timer_left[ki] = ticks;
                 }
-                self.prev_in[ki] = start;
-                if self.timer_left[ki] > 0 {
-                    ports[1] = ONE;
+                let active = self.timer_left[ki] > 0;
+                if active {
                     self.timer_left[ki] -= 1;
-                } else {
-                    ports[1] = ZERO;
                 }
+                from_bool(active)
             }
             KindTag::TimerFedCountdown { ticks } => {
-                let feed = in0;
-                let prev = self.prev_in[ki];
-                if is_truthy(feed) {
+                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                if is_truthy(in0) {
                     if !is_truthy(prev) {
                         self.timer_left[ki] = ticks;
                     }
                     if self.timer_left[ki] > 0 {
                         self.timer_left[ki] -= 1;
                     }
-                    let active = if self.timer_left[ki] == 0 { ONE } else { ZERO };
-                    ports[1] = active;
+                    from_bool(self.timer_left[ki] == 0)
                 } else {
                     self.timer_left[ki] = 0;
-                    ports[1] = ZERO;
+                    ZERO
                 }
-                self.prev_in[ki] = feed;
             }
             KindTag::Delay { ticks, offset } => {
                 let head = usize::from(self.delay_head[ki]);
                 let index = usize::from(offset) + head;
-                let delayed = core::mem::replace(&mut self.delay_buf[index], in0);
                 let next = head + 1;
                 self.delay_head[ki] = if next == usize::from(ticks) {
                     0
                 } else {
                     next as u16
                 };
-                ports[1] = delayed;
-            }
-            KindTag::CalcAdd { domain } => {
-                let a = in0;
-                let b = ports[1];
-                let out = match domain {
-                    SignalDomain::Count => count_add(a, b),
-                    _ => crate::foundation::signal_ops::sat_add(a, b),
-                };
-                ports[2] = out;
-            }
-            KindTag::CalcSub { domain } => {
-                let a = in0;
-                let b = ports[1];
-                let out = match domain {
-                    SignalDomain::Count => count_sub(a, b),
-                    _ => crate::foundation::signal_ops::sat_sub(a, b),
-                };
-                ports[2] = out;
-            }
-            KindTag::CalcMulLevel => {
-                let a = in0;
-                let b = ports[1];
-                ports[2] = crate::foundation::signal_ops::mul(a, b);
-            }
-            KindTag::CalcMulCount => {
-                let a = in0;
-                let b = ports[1];
-                ports[2] = count_mul(a, b);
-            }
-            KindTag::CalcDivLevel => {
-                let a = in0;
-                let b = ports[1];
-                ports[2] = crate::foundation::signal_ops::div(a, b);
-            }
-            KindTag::CalcDivCount => {
-                let a = in0;
-                let b = ports[1];
-                ports[2] = count_div(a, b);
-            }
-            KindTag::CalcDivLevelConst { divisor } => {
-                let a = in0;
-                ports[2] = crate::foundation::signal_ops::div(a, divisor);
-            }
-            KindTag::CalcDivCountConst { divisor } => {
-                let a = in0;
-                ports[2] = count_div(a, divisor);
-            }
-            KindTag::Abs { domain } => {
-                let i = in0;
-                let o = match domain {
-                    SignalDomain::Count => count_abs(i),
-                    _ => level_abs(i),
-                };
-                ports[1] = o;
-            }
-            KindTag::Neg { domain } => {
-                let i = in0;
-                let o = match domain {
-                    SignalDomain::Count => count_neg(i),
-                    _ => level_neg(i),
-                };
-                ports[1] = o;
+                core::mem::replace(&mut self.delay_buf[index], in0)
             }
             KindTag::Map {
                 #[cfg(feature = "signal-f32")]
@@ -343,10 +225,9 @@ impl LoomState<'_> {
                 #[cfg(feature = "signal-i32")]
                 plan,
             } => {
-                let i = in0;
                 #[cfg(feature = "signal-f32")]
                 let o = map_linear_fast(
-                    i,
+                    in0,
                     domain,
                     degenerate,
                     in_min,
@@ -355,15 +236,8 @@ impl LoomState<'_> {
                     out_span,
                 );
                 #[cfg(feature = "signal-i32")]
-                let o = plan.map(i);
-                ports[1] = o;
-            }
-            KindTag::Select => {
-                let sel = in0;
-                let a = ports[1];
-                let b = ports[2];
-                let o = if is_truthy(sel) { b } else { a };
-                ports[3] = o;
+                let o = plan.map(in0);
+                o
             }
             KindTag::Digitize {
                 #[cfg(feature = "signal-f32")]
@@ -383,38 +257,36 @@ impl LoomState<'_> {
                 #[cfg(feature = "signal-i32")]
                 plan,
             } => {
-                let i = in0;
                 #[cfg(feature = "signal-f32")]
                 let o = digitize_fast(
-                    i, domain, degenerate, in_min, out_min, bin_scale, out_scale, last_f,
+                    in0, domain, degenerate, in_min, out_min, bin_scale, out_scale, last_f,
                 );
                 #[cfg(feature = "signal-i32")]
-                let o = plan.digitize(i);
-                ports[1] = o;
+                let o = plan.digitize(in0);
+                o
             }
             KindTag::Threshold {
                 high,
                 low,
                 use_hysteresis,
             } => {
-                let x = in0;
                 let prev = self.flag[ki];
                 let mut latched = prev;
                 if use_hysteresis {
                     if latched {
-                        if x < low {
+                        if in0 < low {
                             latched = false;
                         }
-                    } else if x >= high {
+                    } else if in0 >= high {
                         latched = true;
                     }
                 } else {
-                    latched = x >= high;
+                    latched = in0 >= high;
                 }
                 self.flag[ki] = latched;
-                ports[1] = if latched { ONE } else { ZERO };
-                ports[2] = if !prev && latched { ONE } else { ZERO };
-                ports[3] = if prev && !latched { ONE } else { ZERO };
+                self.values[out + 1] = from_bool(!prev & latched);
+                self.values[out + 2] = from_bool(prev & !latched);
+                from_bool(latched)
             }
             tag @ (KindTag::RandomLevel {
                 require_gate,
@@ -426,159 +298,236 @@ impl LoomState<'_> {
                 min_wired,
                 max_wired,
             }) => {
-                // Unwired min/max ports default to ZERO / ONE (not cleared gather zeros).
+                let [in1, in2] = [1, 2].map(|port| input(self.values, port));
+                // An unwired upper bound means one in the selected domain, not zero.
                 let min_v = if min_wired { in0 } else { ZERO };
                 let max_v = if max_wired {
-                    ports[1]
+                    in1
                 } else {
                     match tag {
                         KindTag::RandomCount { .. } => crate::foundation::from_count(1),
                         _ => ONE,
                     }
                 };
-                let gate = ports[2];
-                let prev = self.prev_in[ki];
-                let rising = !is_truthy(prev) && is_truthy(gate);
-                let sample = if require_gate { rising } else { true };
-                if sample {
+                let prev = core::mem::replace(&mut self.prev_in[ki], in2);
+                let rising = !is_truthy(prev) && is_truthy(in2);
+                // Last sample is stashed in `counter` (shared rune storage).
+                if rising || !require_gate {
                     let u = next_rng_u32(self.rng);
                     let o = match tag {
                         KindTag::RandomCount { .. } => random_count_in_range(u, min_v, max_v),
                         _ => random_level_in_range(u, min_v, max_v),
                     };
-                    ports[3] = o;
-                    // Last sample is stashed in `counter` (shared rune storage).
-                    #[cfg(feature = "signal-f32")]
-                    {
-                        self.counter[ki] = o.to_bits() as i32;
-                    }
-                    #[cfg(feature = "signal-i32")]
-                    {
-                        self.counter[ki] = o;
-                    }
+                    self.counter[ki] = bit(o) as i32;
+                    o
                 } else {
-                    #[cfg(feature = "signal-f32")]
-                    {
-                        ports[3] = f32::from_bits(self.counter[ki] as u32);
-                    }
-                    #[cfg(feature = "signal-i32")]
-                    {
-                        ports[3] = self.counter[ki];
-                    }
+                    from_bits(self.counter[ki] as u32)
                 }
-                self.prev_in[ki] = gate;
-            }
-            KindTag::SqrtLevel => {
-                let i = in0;
-                let o = level_sqrt(i);
-                ports[1] = o;
-            }
-            KindTag::SqrtCount => {
-                let i = in0;
-                let o = count_sqrt(i);
-                ports[1] = o;
-            }
-            KindTag::Identity => ports[1] = in0,
-            KindTag::ConvertBoolToCount => {
-                let i = in0;
-                let o = crate::foundation::from_count(i32::from(is_truthy(i)));
-                ports[1] = o;
-            }
-            KindTag::ConvertLevelToCount => {
-                let i = in0;
-                ports[1] = level_to_count(i);
-            }
-            KindTag::ConvertCountToLevel => {
-                let i = in0;
-                ports[1] = count_to_level(i);
-            }
-            KindTag::Xor => {
-                let a = is_truthy(in0);
-                let b = is_truthy(ports[1]);
-                ports[2] = if a ^ b { ONE } else { ZERO };
-            }
-            KindTag::FallingToZero => {
-                let i = in0;
-                let prev = self.prev_in[ki];
-                let o = if is_truthy(prev) && !is_truthy(i) {
-                    ONE
-                } else {
-                    ZERO
-                };
-                self.prev_in[ki] = i;
-                ports[1] = o;
-            }
-            KindTag::Change => {
-                let i = in0;
-                let prev = self.prev_in[ki];
-                let o = if is_truthy(prev) != is_truthy(i) {
-                    ONE
-                } else {
-                    ZERO
-                };
-                self.prev_in[ki] = i;
-                ports[1] = o;
-            }
-            KindTag::Clamp { min, max } => {
-                debug_assert!(min <= max);
-                let i = in0;
-                let o = if i < min {
-                    min
-                } else if i > max {
-                    max
-                } else {
-                    i
-                };
-                ports[1] = o;
             }
             KindTag::SignalOut => {
-                let v = in0;
                 self.out_signals.push(SignalOutSample {
                     path: HostPathId::new(self.owner, step.act),
-                    value: v,
+                    value: in0,
                 });
+                return;
             }
             KindTag::EmitCommand { enable_wired } => {
-                let trig = in0;
                 // Unwired enable is treated as always on.
-                let enable = if enable_wired { ports[1] } else { ONE };
-                let payload = ports[2];
-                let prev = self.prev_in[ki];
-                if !is_truthy(prev) && is_truthy(trig) && is_truthy(enable) {
+                let enable = !enable_wired || is_truthy(input(self.values, 1));
+                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                if !is_truthy(prev) && is_truthy(in0) && enable {
                     push_emit(
                         self.out_emits,
                         self.dropped_emits,
                         plan.max_emits_per_tick,
                         CmdId::new(self.owner, step.act),
-                        payload,
+                        input(self.values, 2),
                     );
                 }
-                self.prev_in[ki] = trig;
+                return;
             }
+        };
+    }
+}
+
+/// Settle the pure values that loom leaves out because only ports read them.
+pub(crate) fn settle_hidden(values: &mut [Signal], schedule: &Schedule) {
+    for run in &schedule.runs[schedule.loom_runs..] {
+        settle_run(values, schedule, run);
+    }
+}
+
+/// Settle one run whose outputs depend on nothing but other values.
+#[inline]
+fn settle_run(values: &mut [Signal], schedule: &Schedule, run: &Run) {
+    let values = Cell::from_mut(values).as_slice_of_cells();
+    let sweep = Sweep {
+        values,
+        sources: &schedule.sources,
+        run,
+    };
+    let op = match run.kind {
+        RunKind::Pure(op) => op,
+        RunKind::Scan => return sweep.scan(schedule),
+        _ => return sweep.pick(schedule),
+    };
+    match op {
+        PureOp::Eq => sweep.each(|[a, b]| from_bool(a == b)),
+        PureOp::Ne => sweep.each(|[a, b]| from_bool(a != b)),
+        PureOp::Lt => sweep.each(|[a, b]| from_bool(a < b)),
+        PureOp::Lte => sweep.each(|[a, b]| from_bool(a <= b)),
+        PureOp::Gt => sweep.each(|[a, b]| from_bool(a > b)),
+        PureOp::Gte => sweep.each(|[a, b]| from_bool(a >= b)),
+        PureOp::Truthy => sweep.each(|[a]| from_bool(is_truthy(a))),
+        PureOp::Not => sweep.each(|[a]| from_bit(bit(a) ^ bit(ONE))),
+        PureOp::And2 => sweep.each(|[a, b]| from_bit(bit(a) & bit(b))),
+        PureOp::And3 => sweep.each(|[a, b, c]| from_bit(bit(a) & bit(b) & bit(c))),
+        PureOp::And4 => {
+            sweep.each(|[a, b, c, d]| from_bit(bit(a) & bit(b) & bit(c) & bit(d)));
+        }
+        PureOp::Or2 => sweep.each(|[a, b]| from_bit(bit(a) | bit(b))),
+        PureOp::Or3 => sweep.each(|[a, b, c]| from_bit(bit(a) | bit(b) | bit(c))),
+        PureOp::Or4 => {
+            sweep.each(|[a, b, c, d]| from_bit(bit(a) | bit(b) | bit(c) | bit(d)));
+        }
+        PureOp::Xor => sweep.each(|[a, b]| from_bit(bit(a) ^ bit(b))),
+        PureOp::Select => sweep.each(|[on, a, b]| select(on, a, b)),
+        PureOp::AddCount => sweep.each(|[a, b]| count_add(a, b)),
+        PureOp::AddLevel => sweep.each(|[a, b]| signal_ops::sat_add(a, b)),
+        PureOp::SubCount => sweep.each(|[a, b]| count_sub(a, b)),
+        PureOp::SubLevel => sweep.each(|[a, b]| signal_ops::sat_sub(a, b)),
+        PureOp::MulCount => sweep.each(|[a, b]| count_mul(a, b)),
+        PureOp::MulLevel => sweep.each(|[a, b]| signal_ops::mul(a, b)),
+        PureOp::DivCount => sweep.each(|[a, b]| count_div(a, b)),
+        PureOp::DivLevel => sweep.each(|[a, b]| signal_ops::div(a, b)),
+        PureOp::AbsCount => sweep.each(|[a]| count_abs(a)),
+        PureOp::AbsLevel => sweep.each(|[a]| level_abs(a)),
+        PureOp::NegCount => sweep.each(|[a]| count_neg(a)),
+        PureOp::NegLevel => sweep.each(|[a]| level_neg(a)),
+        PureOp::SqrtCount => sweep.each(|[a]| count_sqrt(a)),
+        PureOp::SqrtLevel => sweep.each(|[a]| level_sqrt(a)),
+        PureOp::Clamp => sweep.each(|[a, min, max]| {
+            if a < min {
+                min
+            } else if a > max {
+                max
+            } else {
+                a
+            }
+        }),
+        PureOp::BoolToCount => {
+            sweep.each(|[a]| crate::foundation::from_count(i32::from(is_truthy(a))));
+        }
+        PureOp::LevelToCount => sweep.each(|[a]| level_to_count(a)),
+        PureOp::CountToLevel => sweep.each(|[a]| count_to_level(a)),
+        PureOp::Identity => sweep.each(|[a]| a),
+    }
+}
+
+/// One run of a pure operation over the value slots.
+struct Sweep<'a> {
+    /// Cells let outputs advance as a slice while later steps read them back.
+    values: &'a [Cell<Signal>],
+    sources: &'a [u32],
+    run: &'a Run,
+}
+
+impl Sweep<'_> {
+    #[inline(always)]
+    fn each<const N: usize>(&self, op: impl Fn([Signal; N]) -> Signal) {
+        let len = self.run.len as usize;
+        let outputs = &self.values[self.run.out as usize..][..len];
+        let sources = &self.sources[self.run.start as usize..][..len * N];
+        for (output, sources) in outputs.iter().zip(sources.chunks_exact(N)) {
+            let sources: &[u32; N] = sources.try_into().expect("chunks hold N slots");
+            output.set(op(sources.map(|slot| self.values[slot as usize].get())));
+        }
+    }
+
+    fn scan(&self, schedule: &Schedule) {
+        let outputs = &self.values[self.run.out as usize..][..self.run.len as usize * 2];
+        let scans = &schedule.scans[self.run.start as usize..];
+        for (outputs, scan) in outputs.chunks_exact(2).zip(scans) {
+            let row = self.first_row(schedule, scan);
+            // The row is a private index, never a numeric signal. Picks read
+            // its bits directly; only the separate match bit can reach a port.
+            outputs[0].set(from_bits(row));
+            outputs[1].set(from_bool(row != 0));
+        }
+    }
+
+    /// One-based index of the first row whose facts all hold, or zero.
+    #[inline]
+    fn first_row(&self, schedule: &Schedule, scan: &ScanStep) -> u32 {
+        let facts = &self.sources[scan.facts as usize..][..scan.fact_count as usize];
+        let mut masks = &schedule.masks[scan.masks as usize..];
+        for first in (0..scan.rows).step_by(WORD_BITS) {
+            let count = (scan.rows - first).min(WORD_BITS as u32);
+            let mut rows = usize::MAX >> (WORD_BITS as u32 - count);
+            // True leaves all rows eligible. False clears every row requiring
+            // this fact. The low set bit of ONE works for both f32 and Q16.
+            for (&slot, &without) in facts.iter().zip(masks) {
+                let fact = bit(self.values[slot as usize].get()) >> bit(ONE).trailing_zeros();
+                rows &= without | ((fact & 1) as usize).wrapping_neg();
+            }
+            if rows != 0 {
+                return first + rows.trailing_zeros() + 1;
+            }
+            masks = &masks[facts.len()..];
+        }
+        0
+    }
+
+    fn pick(&self, schedule: &Schedule) {
+        let outputs = &self.values[self.run.out as usize..][..self.run.len as usize];
+        for (output, &start) in outputs
+            .iter()
+            .zip(&schedule.picks[self.run.start as usize..])
+        {
+            let start = start as usize;
+            let row = bit(self.values[self.sources[start] as usize].get()) as usize;
+            let value = self.sources[start + 1 + row];
+            output.set(self.values[value as usize].get());
         }
     }
 }
 
-/// Load the whole input prefix before writing it. Forward slot zero directly
-/// so a serial chain need not wait for its own store at every step.
+/// Raw encoding. A Bool signal is zero, negative zero or one, so gates combine
+/// encodings and [`from_bit`] keeps the bits that can be set in a one.
 #[inline]
-fn gather<const N: usize>(
-    port_vals: &mut [Signal],
-    base: usize,
-    sources: [u32; N],
-) -> (&mut [Signal; MAX_PORTS], Signal) {
-    let values = sources.map(|src| port_vals[src as usize]);
-    let ports = port_row(port_vals, base);
-    ports[..N].copy_from_slice(&values);
-    (ports, values[0])
+fn bit(value: Signal) -> u32 {
+    #[cfg(feature = "signal-f32")]
+    {
+        value.to_bits()
+    }
+    #[cfg(feature = "signal-i32")]
+    {
+        value as u32
+    }
 }
 
-/// One knot's fixed-size port row, so slot accesses need no further bounds checks.
 #[inline]
-fn port_row(port_vals: &mut [Signal], base: usize) -> &mut [Signal; MAX_PORTS] {
-    (&mut port_vals[base..base + MAX_PORTS])
-        .try_into()
-        .expect("every knot owns a full port row")
+fn from_bit(bits: u32) -> Signal {
+    from_bits(bits & bit(ONE))
+}
+
+/// Select `b` for true and `a` for false, preserving the chosen signal's bits.
+#[inline]
+fn select(on: Signal, a: Signal, b: Signal) -> Signal {
+    let mask = u32::from(bit(on) & bit(ONE) != 0).wrapping_neg();
+    from_bits(bit(a) ^ ((bit(a) ^ bit(b)) & mask))
+}
+
+#[inline]
+fn from_bits(bits: u32) -> Signal {
+    #[cfg(feature = "signal-f32")]
+    {
+        f32::from_bits(bits)
+    }
+    #[cfg(feature = "signal-i32")]
+    {
+        bits as i32
+    }
 }
 
 /// Advance the xorshift stream shared by every Random knot.
@@ -603,17 +552,6 @@ pub(crate) fn push_emit(
         return;
     }
     out.push(Emit { cmd, payload });
-}
-
-fn compare(op: CompareOp, lhs: Signal, rhs: Signal) -> bool {
-    match op {
-        CompareOp::Eq => lhs == rhs,
-        CompareOp::Ne => lhs != rhs,
-        CompareOp::Lt => lhs < rhs,
-        CompareOp::Lte => lhs <= rhs,
-        CompareOp::Gt => lhs > rhs,
-        CompareOp::Gte => lhs >= rhs,
-    }
 }
 
 #[inline]
@@ -977,11 +915,11 @@ mod test_helper_dispatch_tests {
     #[test]
     fn nonmatching_precompute_tags_return_the_requested_fallback() {
         assert_eq!(
-            map_linear_from_tag_for_test(KindTag::Not, ONE, from_count(7)),
+            map_linear_from_tag_for_test(KindTag::Change, ONE, from_count(7)),
             from_count(7)
         );
         assert_eq!(
-            digitize_from_tag_for_test(KindTag::Not, ONE, from_count(9)),
+            digitize_from_tag_for_test(KindTag::Change, ONE, from_count(9)),
             from_count(9)
         );
     }
@@ -1541,7 +1479,7 @@ mod map_tests {
     #[test]
     #[should_panic(expected = "map precompute must return a Map tag")]
     fn i32_map_plan_rejects_non_map_tags() {
-        let _ = i32_map_plan(KindTag::Not);
+        let _ = i32_map_plan(KindTag::Change);
     }
 
     #[cfg(feature = "signal-i32")]
