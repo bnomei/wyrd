@@ -4,6 +4,34 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## 0.9.0 - 2026-12-26
+
+Wyrd 0.9.0 speeds up repeated decisions on a bound graph. Update the core and Bevy adapter
+together. The core selects the matching declaration compiler when you enable `declarations`.
+Existing declarations need no edits. The minimum Rust versions remain 1.75 for the core and
+compiler and 1.97.1 for Bevy.
+
+- Named bindings write adjacent senses of the same type together. An invalid f32 level still
+  stops the sample at that field, before `eval` settles the graph. Retry with a complete sample.
+- Ordered choices test 32 rows at a time, starting with the last row. A matching zero still
+  overrides an earlier value. Random draws and outbox entries keep their evaluation order.
+- The runtime stores each knot's state together. Checkpoints keep their existing array format,
+  including the length checks on restore.
+- Validated weaves retain resolved thread endpoints for binding. Cloning a weave now copies
+  those endpoints too. If builder IDs run out, creating another builder returns an error
+  instead of reusing an ID that might still belong to a handle.
+
+On the 32-row freight table, **100 evaluations on one binding took 37.7% less time with f32
+and 32.2% less with Q16** than in 0.8.0. Building and binding the table took 28.7% and 30.6%
+less time, respectively. Cloning a small weave and some isolated delay and square-root
+benchmarks took longer.
+
+These percentages are the median changes across eight alternating pairs of Divan run medians
+on one pinned x86-64 Intel Xeon CPU, using Rust 1.97.1 and release LTO. To compare `v0.8.0`
+and `v0.9.0`, run the two `named_weave` commands [below](#080---2026-12-26) on each tag.
+The [performance guide](docs/concepts/performance-model.md#measure-the-right-thing) separates
+the timed batch from graph construction and binding.
+
 ## 0.8.0 - 2026-12-26
 
 The core, the new optional declaration compiler and the Bevy adapter share version 0.8.0.
