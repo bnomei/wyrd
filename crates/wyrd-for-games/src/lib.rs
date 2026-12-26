@@ -4,6 +4,12 @@
 //! sample host senses and settle it once per frame. Use [`core`], [`graph`],
 //! and [`runtime`] when an explicit layer namespace is clearer.
 //!
+//! Use [`weave!`] for a complete graph or [`pattern!`] for a reusable fragment.
+//! Enable `declarations` for named modules with typed inputs and outputs. Bind
+//! once and call `eval` for each independent candidate, or choose `mode: persistent;`
+//! to carry state across frames. Use [`Weave::compose`] when host data determines
+//! the graph's shape at run time.
+//!
 //! The crate root re-exports the common authoring and runtime vocabulary. The
 //! layer modules provide the same contracts grouped by intent. Implementation
 //! modules stay private so downstream code cannot depend on bind tables or
@@ -27,14 +33,29 @@
 extern crate alloc;
 extern crate no_std_compat as std;
 
-/// Allocation types used by exported declarative authoring macros.
+#[cfg(feature = "declarations")]
+#[doc(hidden)]
+pub use wyrd_for_games_macros::__declare;
+
+#[cfg(not(feature = "declarations"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __declare {
+    ($($input:tt)*) => {
+        compile_error!("named weave! and pattern! modules require the `declarations` feature");
+    };
+}
+
+/// Engine path and allocation helpers for exported authoring macros.
 ///
-/// This is public only so macro expansions remain portable to `no_std + alloc`
-/// callers; it is not part of the supported hand-written API.
+/// Expansions work with renamed dependencies and `no_std + alloc` callers.
+/// Handwritten code should use the crate root instead.
 #[doc(hidden)]
 pub mod __private {
+    pub use crate as api;
     pub use crate::std::string::String;
     pub use crate::std::vec::Vec;
+    pub use alloc::format;
 }
 
 mod authoring;
@@ -73,9 +94,9 @@ pub mod graph {
     pub use crate::authoring::{
         slot_of, validate, validate_report, Bool, BoolWire, Budget, BudgetWarning, BuildError,
         ComposeError, Composer, Count, CountWire, InputPort, KnotDef, KnotHandle, Level, LevelWire,
-        NumericWireDomain, OutputPort, Pattern, PatternDef, PatternExportDef, PatternInstance,
-        PortRefDef, ResolvedPortDomains, ThreadDef, ThresholdWires, ValidateReport,
-        ValidationError, Weave, WeaveBuilder, WeaveDef, Wire, WireDomain,
+        MatchWires, NumericWireDomain, OutputPort, Pattern, PatternDef, PatternExportDef,
+        PatternInstance, PortRefDef, ResolvedPortDomains, ThreadDef, ThresholdWires,
+        ValidateReport, ValidationError, Weave, WeaveBuilder, WeaveDef, Wire, WireDomain,
     };
     pub use crate::runtime_impl::{
         EmitCommandManifest, RecipeManifest, SignalInManifest, SignalOutManifest,
@@ -115,7 +136,7 @@ pub use foundation::{
 
 pub use authoring::{
     slot_of, validate, validate_report, Bool, BoolWire, Budget, BudgetWarning, BuildError,
-    ComposeError, Composer, Count, CountWire, InputPort, KnotDef, Level, LevelWire,
+    ComposeError, Composer, Count, CountWire, InputPort, KnotDef, Level, LevelWire, MatchWires,
     NumericWireDomain, OutputPort, Pattern, PatternDef, PatternExportDef, PatternInstance,
     PortRefDef, ResolvedPortDomains, ThreadDef, ThresholdWires, ValidateReport, ValidationError,
     Weave, WeaveBuilder, WeaveDef, Wire, WireDomain,

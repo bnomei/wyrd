@@ -19,6 +19,8 @@ format:
 
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p wyrd-for-games --all-targets --no-default-features --features "std,signal-f32,declarations" -- -D warnings
+    cargo clippy -p wyrd-for-games --all-targets --no-default-features --features "std,signal-i32,declarations" -- -D warnings
 
 test-workspace:
     cargo test --workspace --all-targets --locked
@@ -30,6 +32,7 @@ quality:
 
 test-signal features:
     cargo test -p wyrd-for-games --no-default-features --features "{{features}}"
+    cargo test -p wyrd-for-games --no-default-features --features "{{features}},declarations"
     cargo test -p wyrd-for-games --no-default-features --features "{{features}},serde-ron"
     cargo test -p wyrd-for-games --no-default-features --features "{{features}},serde-json"
     cargo test -p wyrd-for-games --no-default-features --features "{{features}},serde-ron,serde-json"
@@ -44,23 +47,29 @@ test-bevy:
     cargo build -p wyrd-for-games-bevy --example and_door
 
 test-docs:
-    cargo test -p wyrd-for-games --doc --no-default-features --features "std,signal-f32,serde-ron,serde-json,schema" --locked
+    cargo test -p wyrd-for-games --doc --no-default-features --features "std,signal-f32,serde-ron,serde-json,schema,declarations" --locked
 
 compile-workflows:
     gh aw compile
 
 publish-core:
+    cargo publish -p wyrd-for-games-macros --locked
     cargo publish -p wyrd-for-games --locked
 
 msrv-no-std:
     cargo +1.75 check -p wyrd-for-games --no-default-features --features "alloc,signal-f32"
     cargo +1.75 check -p wyrd-for-games --no-default-features --features "alloc,signal-i32"
+    cargo +1.75 check -p wyrd-for-games --no-default-features --features "alloc,signal-f32,declarations"
+    cargo +1.75 check -p wyrd-for-games --no-default-features --features "alloc,signal-i32,declarations"
 
 coverage:
-    cargo llvm-cov --workspace --exclude wyrd-for-games-bevy --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' --lcov --output-path lcov-f32.info
-    bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games/src '(^|/)crates/wyrd-for-games/src/examples/'
+    # A previous run ends with Bevy, whose binary also contains the old core line map.
     cargo llvm-cov clean --workspace
-    cargo llvm-cov -p wyrd-for-games --no-default-features --features "std,signal-i32" --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' --lcov --output-path lcov-i32.info
+    cargo llvm-cov --workspace --exclude wyrd-for-games-bevy --features wyrd-for-games/declarations --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' --lcov --output-path lcov-f32.info
+    bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games/src '(^|/)crates/wyrd-for-games/src/examples/'
+    bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games-macros/src
+    cargo llvm-cov clean --workspace
+    cargo llvm-cov -p wyrd-for-games --no-default-features --features "std,signal-i32,declarations" --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' --lcov --output-path lcov-i32.info
     bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games/src '(^|/)crates/wyrd-for-games/src/examples/'
     cargo llvm-cov clean --workspace
     cargo llvm-cov -p wyrd-for-games --no-default-features --features "std,signal-f32,serde-ron" --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' --summary-only
@@ -73,10 +82,11 @@ coverage:
     bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games-bevy/src
 
 publish-readiness:
+    cargo package -p wyrd-for-games-macros --locked --list
     cargo package -p wyrd-for-games --locked --list
     cargo package -p wyrd-for-games-bevy --locked --list
     just test-docs
-    RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps
+    RUSTDOCFLAGS='-D warnings -W missing-docs' cargo doc --workspace --no-deps --features "serde-ron,serde-json,schema,declarations,bevy_log" --locked
 
 ci-all:
     just quality

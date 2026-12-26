@@ -288,12 +288,13 @@ fn loom_restores_constants_and_unwired_inputs_after_outside_writes() {
         id: "outside-writes";
         knots {
             power = KnotKind::constant(ONE, SignalDomain::Bool);
-            latch = KnotKind::flag(FlagPriority::ResetWins, false);
+            latch = KnotKind::flag(FlagPriority::ResetWins, true);
             lit = KnotKind::signal_out("lit", SignalDomain::Bool);
             open = KnotKind::signal_out("open", SignalDomain::Bool);
         }
         threads {
-            power.out -> lit.in; power.out -> latch.set; latch.out -> open.in;
+            // Only slot 2 is wired. Both earlier slots must keep their own zero.
+            power.out -> lit.in; power.out -> latch.toggle; latch.out -> open.in;
         }
     }
     .unwrap();
@@ -319,6 +320,9 @@ fn loom_restores_constants_and_unwired_inputs_after_outside_writes() {
     runtime.restore(&written).unwrap();
     assert_eq!(runtime.get_port_checked(latch, reset), Ok(ONE));
     assert_eq!(settle(&mut runtime, 2), [ONE, ONE]);
+    assert_eq!(runtime.get_port_checked(latch, PortSlot::new(0)), Ok(ZERO));
+    assert_eq!(runtime.get_port_checked(latch, reset), Ok(ZERO));
+    assert_eq!(runtime.get_port_checked(latch, PortSlot::new(2)), Ok(ONE));
 }
 
 #[test]

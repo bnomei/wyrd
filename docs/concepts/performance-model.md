@@ -6,10 +6,10 @@ entire game.
 
 ## The contract
 
-Authoring uses names, validation, and flexible topology. `Runtime::bind` turns a validated `Weave`
-into dense runtime state: host paths and commands are interned, inbound edges become compact tables,
-topological order and dispatch tags are prepared, and state/outbox/delay storage is allocated for
-the bound graph.
+`Runtime::bind` turns a validated `Weave` into a list of evaluation steps in topological order.
+Each step stores its source ports in input order and the operation to run, including the width of
+each Boolean gate. Binding also interns host paths and commands and allocates storage for state,
+the outbox and delays. The runtime can then read each input directly without walking an edge list.
 
 Each later `Runtime::loom()` performs one deterministic pass over that bound DAG:
 
@@ -88,6 +88,11 @@ cargo bench -p wyrd-for-games
 cargo bench -p wyrd-for-games --bench settle_chain
 cargo bench -p wyrd-for-games --bench bind
 
+# Named declarations: 100 decisions on a warm graph. Drop the filter to include setup.
+cargo bench -p wyrd-for-games --features declarations --bench named_weave -- eval_100
+cargo bench -p wyrd-for-games --no-default-features \
+  --features "std,signal-i32,declarations" --bench named_weave -- eval_100
+
 # Q16 behaviour on the target toolchain
 cargo bench -p wyrd-for-games --no-default-features --features "std,signal-i32"
 ```
@@ -96,10 +101,19 @@ The repository includes runtime chain, catalog, stateful, bind, and isolated eva
 plus a headless Bevy Sample → Loom → Apply benchmark, all run locally with Divan.
 Correctness CI covers the integer and `no_std` paths, but that is not an i32 performance measurement.
 
-Benchmark throughput counters report top-level timed operations: loom calls, host updates, binds,
-or pattern expansions. They do not report knot count. Benchmark names call out identity, endpoint,
+Benchmark throughput counters report loom calls, decisions, host updates, binds or pattern
+expansions. They do not report knot count. Benchmark names call out identity, endpoint,
 first-loom, and steady-state cases so those controls are not mistaken for representative arithmetic
 workloads. Bind rows separate pre-cloned bind cost from cloning and clone-plus-bind load cost.
+
+`named_weave` uses a 32-row freight table with overlapping conditions and zero-price overrides.
+Start with `eval_100`: each timed iteration scores 100 candidates at one host tick on the same
+warm binding. It cycles through 256 precomputed inputs, writes typed senses, settles the graph
+and reads both outputs for every candidate. Divan reports time per batch and decisions per second.
+
+`build_table` constructs and validates the graph. `bind_precloned` binds an already built graph,
+while `build_and_bind_table` times the full `freight::bind()` call, including handle resolution.
+None of these setup costs enter `eval_100`. No row measures Rust compilation.
 
 When a game is slow, measure host sampling and application beside `loom()`. A graph may be cheap
 while a spatial query, animation update, or command allocation dominates the actual frame.

@@ -4,6 +4,21 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## Unreleased
+
+- Enable `declarations` for named `weave!` and `pattern!` modules. Declare typed senses,
+  expressions, reusable patterns and outputs. Bind once for independent `eval` calls or
+  choose `mode: persistent;` for explicit frames, timers and commands. The existing macro
+  forms keep their default dependency set.
+- `Composer::all` and `any` group Boolean wires. `last` and `last_from` select the last
+  matching row in source order and expose a separate match bit. The generated graphs use
+  the existing catalog, validation limits and runtime.
+- `WeaveBuilder` reuses resolved knot indices during validation. Binding stores source
+  ports directly in each evaluation step and selects the operation for each Boolean gate
+  width. Graph ordering, budgets and the checkpoint format are unchanged.
+- The `named_weave` benchmark separates 100 decisions on one warm binding (`eval_100`)
+  from graph construction and binding. See the [performance guide](docs/concepts/performance-model.md#measure-the-right-thing).
+
 ## 0.7.0 - 2026-12-23
 
 The core and Bevy adapter move to 0.7.0 together. Existing graphs and checkpoints need no

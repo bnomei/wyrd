@@ -1,7 +1,8 @@
 //! Settle a bound graph in one topological pass without allocating graph topology.
 //!
-//! Seed SignalIn and OnStart before walking the compiled steps. Each step gathers
-//! its inputs, updates knot state and makes outputs available to later steps.
+//! Restore dirty constants and unwired inputs before seeding SignalIn and
+//! OnStart. Each step gathers its input slots, updates knot state and makes
+//! outputs available to later steps. The port rows remain readable by the host.
 
 use crate::foundation::{
     is_truthy, CompareOp, FlagPriority, KnotId, PortSlot, Signal, SignalDomain, ONE, ZERO,
@@ -9,7 +10,7 @@ use crate::foundation::{
 
 use alloc::vec::Vec;
 
-use crate::runtime_impl::bind::{CompiledPlan, Runtime, SenseSeed, Step, MAX_PORTS};
+use crate::runtime_impl::bind::{CompiledPlan, Inputs, Runtime, SenseSeed, Step, MAX_PORTS};
 use crate::runtime_impl::handles::{CmdId, HostPathId};
 use crate::runtime_impl::kind_tag::KindTag;
 use crate::runtime_impl::outbox::{Emit, SignalOutSample};
@@ -106,63 +107,47 @@ impl LoomState<'_> {
         self.port_vals[usize::from(knot) * MAX_PORTS + usize::from(slot)] = value;
     }
 
-    /// Copy one knot's wired inputs into its port row, then evaluate it.
-    ///
-    /// A bound graph is acyclic, so no input reads a port of the knot being written.
+    /// Gather in slot order, including fixed zeros between wired inputs.
+    /// Optional ports use the tag's wiring flags to distinguish an absent
+    /// input from a connected input whose current value is zero.
     #[inline]
     fn settle_step(&mut self, plan: &CompiledPlan, step: &Step) {
         let ki = usize::from(step.kid);
         let base = ki * MAX_PORTS;
-        let [first, second] = step.inputs;
-        let ports: &mut [Signal; MAX_PORTS];
-        let in0;
-        if first.is_only_slot_zero() {
-            in0 = self.port_vals[first.address()];
-            ports = port_row(self.port_vals, base);
-            ports[0] = in0;
-        } else if first.is_pair() {
-            let value = self.port_vals[first.address()];
-            let value2 = self.port_vals[second.address()];
-            ports = port_row(self.port_vals, base);
-            ports[second.slot()] = value2;
-            ports[first.slot()] = value;
-            // Slot 0 usually arrives as a copy. Using the copied value keeps a serial
-            // chain from waiting for its own port store at every knot.
-            in0 = if first.slot() == 0 { value } else { ports[0] };
-        } else {
-            let start = first.address();
-            for &(from, fs, ts) in &plan.inbound_edges[start..start + first.range_len()] {
-                self.port_vals[base + usize::from(ts)] =
-                    self.port_vals[usize::from(from) * MAX_PORTS + usize::from(fs)];
-            }
-            ports = port_row(self.port_vals, base);
-            in0 = ports[0];
-        }
+        let (ports, in0) = match step.inputs {
+            Inputs::Unwired => (port_row(self.port_vals, base), ZERO),
+            Inputs::One(src) => gather(self.port_vals, base, src),
+            Inputs::Two(src) => gather(self.port_vals, base, src),
+            Inputs::Three(src) => gather(self.port_vals, base, src),
+            Inputs::Four(src) => gather(self.port_vals, base, src),
+        };
+        let boolean = |value| if value { ONE } else { ZERO };
         match step.tag {
-            KindTag::Not => {
-                let i = in0;
-                let o = if is_truthy(i) { ZERO } else { ONE };
-                ports[1] = o;
+            KindTag::Not => ports[1] = boolean(!is_truthy(in0)),
+            KindTag::Truthy => ports[1] = boolean(is_truthy(in0)),
+            KindTag::And2 => ports[2] = boolean(is_truthy(in0) & is_truthy(ports[1])),
+            KindTag::And3 => {
+                ports[3] = boolean(is_truthy(in0) & is_truthy(ports[1]) & is_truthy(ports[2]));
             }
-            KindTag::And { arity } => {
-                let mut ok = is_truthy(in0);
-                for s in 1..arity {
-                    if !ok {
-                        break;
-                    }
-                    ok = is_truthy(ports[usize::from(s)]);
-                }
-                ports[usize::from(arity)] = if ok { ONE } else { ZERO };
+            KindTag::And4 => {
+                ports[4] = boolean(
+                    is_truthy(in0)
+                        & is_truthy(ports[1])
+                        & is_truthy(ports[2])
+                        & is_truthy(ports[3]),
+                );
             }
-            KindTag::Or { arity } => {
-                let mut ok = is_truthy(in0);
-                for s in 1..arity {
-                    if ok {
-                        break;
-                    }
-                    ok = is_truthy(ports[usize::from(s)]);
-                }
-                ports[usize::from(arity)] = if ok { ONE } else { ZERO };
+            KindTag::Or2 => ports[2] = boolean(is_truthy(in0) | is_truthy(ports[1])),
+            KindTag::Or3 => {
+                ports[3] = boolean(is_truthy(in0) | is_truthy(ports[1]) | is_truthy(ports[2]));
+            }
+            KindTag::Or4 => {
+                ports[4] = boolean(
+                    is_truthy(in0)
+                        | is_truthy(ports[1])
+                        | is_truthy(ports[2])
+                        | is_truthy(ports[3]),
+                );
             }
             KindTag::RisingFromZero => {
                 let i = in0;
@@ -269,19 +254,16 @@ impl LoomState<'_> {
                 self.prev_in[ki] = feed;
             }
             KindTag::Delay { ticks, offset } => {
-                let i = in0;
-                if ticks == 0 {
-                    ports[1] = i;
+                let head = usize::from(self.delay_head[ki]);
+                let index = usize::from(offset) + head;
+                let delayed = core::mem::replace(&mut self.delay_buf[index], in0);
+                let next = head + 1;
+                self.delay_head[ki] = if next == usize::from(ticks) {
+                    0
                 } else {
-                    let len = usize::from(ticks);
-                    let off = usize::from(offset);
-                    let head = self.delay_head[ki] as usize;
-                    let o = self.delay_buf[off + head];
-                    self.delay_buf[off + head] = i;
-                    let next = head + 1;
-                    self.delay_head[ki] = if next == len { 0 } else { next as u16 };
-                    ports[1] = o;
-                }
+                    next as u16
+                };
+                ports[1] = delayed;
             }
             KindTag::CalcAdd { domain } => {
                 let a = in0;
@@ -496,18 +478,11 @@ impl LoomState<'_> {
                 let o = count_sqrt(i);
                 ports[1] = o;
             }
-            KindTag::ConvertBoolToLevel | KindTag::ConvertIdentity => {
-                let i = in0;
-                ports[1] = i;
-            }
+            KindTag::Identity => ports[1] = in0,
             KindTag::ConvertBoolToCount => {
                 let i = in0;
                 let o = crate::foundation::from_count(i32::from(is_truthy(i)));
                 ports[1] = o;
-            }
-            KindTag::ConvertLevelToBool | KindTag::ConvertCountToBool => {
-                let i = in0;
-                ports[1] = if is_truthy(i) { ONE } else { ZERO };
             }
             KindTag::ConvertLevelToCount => {
                 let i = in0;
@@ -582,6 +557,20 @@ impl LoomState<'_> {
             }
         }
     }
+}
+
+/// Load the whole input prefix before writing it. Forward slot zero directly
+/// so a serial chain need not wait for its own store at every step.
+#[inline]
+fn gather<const N: usize>(
+    port_vals: &mut [Signal],
+    base: usize,
+    sources: [u32; N],
+) -> (&mut [Signal; MAX_PORTS], Signal) {
+    let values = sources.map(|src| port_vals[src as usize]);
+    let ports = port_row(port_vals, base);
+    ports[..N].copy_from_slice(&values);
+    (ports, values[0])
 }
 
 /// One knot's fixed-size port row, so slot accesses need no further bounds checks.

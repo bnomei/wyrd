@@ -90,6 +90,9 @@ pub struct WeaveBuilder {
     id: String,
     knots: Vec<KnotDef>,
     threads: Vec<ThreadDef>,
+    /// `connect` and `include` append one (source, destination) pair for each
+    /// thread. Validation reuses the indices; the immutable weave keeps names.
+    endpoints: Vec<(u16, u16)>,
     numeric: NumericPath,
     names: BTreeMap<String, u16>,
 }
@@ -111,6 +114,7 @@ impl WeaveBuilder {
             id,
             knots: Vec::new(),
             threads: Vec::new(),
+            endpoints: Vec::new(),
             numeric: NumericPath::compiled(),
             names: BTreeMap::new(),
         })
@@ -204,6 +208,7 @@ impl WeaveBuilder {
             from: PortRefDef::new(from_knot.id.clone(), from.name),
             to: PortRefDef::new(to_knot.id.clone(), to.name),
         });
+        self.endpoints.push((from.knot, to.knot));
         Ok(self)
     }
 
@@ -253,6 +258,12 @@ impl WeaveBuilder {
             self.names.insert(knot.id.clone(), index);
             self.knots.push(knot);
         }
+        self.endpoints.extend(
+            expanded
+                .threads
+                .iter()
+                .map(|thread| (self.names[&thread.from.knot], self.names[&thread.to.knot])),
+        );
         self.threads.extend(expanded.threads);
         let mut key = String::new();
         let mut resolve = |port: &PortRefDef| {
@@ -307,7 +318,7 @@ impl WeaveBuilder {
             knots: self.knots,
             threads: self.threads,
         };
-        super::validate::validate_builder_def(&def, &self.names)?;
+        super::validate::validate_builder_def(&def, &self.endpoints)?;
         Ok(Weave::from_validated(def))
     }
 

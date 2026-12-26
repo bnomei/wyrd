@@ -1,6 +1,13 @@
+//! Check generated graphs against the public authoring and runtime contracts,
+//! including wire ownership, shared groups and source-ordered overrides.
+
+mod common;
+
+use common::{signal_out_truthy, signal_out_value};
 use wyrd::{
-    from_count, pattern, weave, CalcOp, CompareOp, ComposeError, FlagPriority, KnotKind, Level,
-    LevelWire, SignalDomain, TimerMode, Weave, ONE, ZERO,
+    from_count, from_level, pattern, validate, weave, BindOpts, Budget, BuildError, CalcOp,
+    CompareOp, ComposeError, FlagPriority, HostTime, KnotKind, Level, LevelWire, Runtime,
+    SignalDomain, TimerMode, Weave, ONE, ZERO,
 };
 
 #[test]
@@ -83,6 +90,10 @@ fn composer_preserves_structured_builder_and_validation_errors() {
         Ok(())
     });
     assert!(matches!(duplicate, Err(ComposeError::Build(_))));
+    assert!(matches!(
+        BuildError::from(duplicate.unwrap_err()),
+        BuildError::DuplicateKnotId { .. }
+    ));
 
     let invalid = Weave::compose("invalid", |composer| {
         let source = composer.bool_constant("source", true)?;
@@ -91,6 +102,10 @@ fn composer_preserves_structured_builder_and_validation_errors() {
         Ok(())
     });
     assert!(matches!(invalid, Err(ComposeError::Validation(_))));
+    assert!(matches!(
+        BuildError::from(invalid.unwrap_err()),
+        BuildError::Validation(wyrd::ValidationError::UnconnectedRequired { .. })
+    ));
 }
 
 #[test]
@@ -233,4 +248,282 @@ fn compose_errors_format_both_sources() {
     })
     .expect_err("unwired required ports fail final validation");
     assert!(validation.to_string().contains("required input"));
+}
+
+#[test]
+fn empty_and_singleton_reductions_use_identities_and_pass_through_wires() {
+    let weave = Weave::compose("identities", |c| {
+        let yes = c.all("yes", &[])?;
+        let no = c.any("no", &[])?;
+        assert_eq!(c.all("one", &[&no])?.port(), no.port());
+        assert_eq!(c.any("one", &[&yes])?.port(), yes.port());
+
+        let empty = c.last("empty", &yes, &[])?;
+        assert_eq!(empty.out.port(), yes.port());
+        let low = c.level_constant("low", -0.5)?;
+        let high = c.level_constant("high", 0.75)?;
+        let single = c.last("single", &high, &[("only", &yes, &low)])?;
+        assert_eq!(single.matched.port(), yes.port());
+        c.signal_out("all-out", "all", &empty.out)?;
+        c.signal_out("any-out", "any", &no)?;
+        c.signal_out("matched-out", "matched", &empty.matched)?;
+        c.signal_out("value-out", "value", &single.out)
+    })
+    .unwrap();
+    assert_eq!(weave.knots().len(), 10);
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    rt.begin_frame(HostTime { tick: 0 });
+    rt.loom();
+    assert!(signal_out_truthy(&rt, "all"));
+    assert!(!signal_out_truthy(&rt, "any"));
+    assert!(!signal_out_truthy(&rt, "matched"));
+    assert_eq!(signal_out_value(&rt, "value"), from_level(-0.5));
+}
+
+#[test]
+fn boolean_reductions_share_pairs_and_groups_but_keep_explicit_roots() {
+    let weave = Weave::compose("grouping", |c| {
+        let mut inputs = Vec::new();
+        for i in 0..9 {
+            inputs.push(c.bool_input(format!("bit-{i}"))?);
+        }
+        let bits: Vec<_> = inputs.iter().collect();
+        let pair = c.all("pair", &[&inputs[0].clone(), bits[1]])?;
+        let all = c.all("all", &bits)?;
+        let other = c.all("other", &bits)?;
+        let any = c.any("any", &bits)?;
+        assert_ne!(all.port(), other.port());
+        c.signal_out("pair-out", "pair", &pair)?;
+        c.signal_out("all-out", "all", &all)?;
+        c.signal_out("any-out", "any", &any)
+    })
+    .unwrap();
+
+    // Four adjacent pairs (including the named pair), a group of four, then
+    // the named roots combine that group with the unpaired ninth bit.
+    let count = |kind| weave.knots().iter().filter(|k| k.kind == kind).count();
+    assert_eq!(count(KnotKind::and2()), 6);
+    assert_eq!(count(KnotKind::And { arity: 4 }), 1);
+    assert_eq!(count(KnotKind::or2()), 5);
+    assert_eq!(count(KnotKind::Or { arity: 4 }), 1);
+    for id in ["pair", "all", "other", "any"] {
+        assert!(weave.knots().iter().any(|k| k.id == id));
+    }
+
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    for mask in 0..512 {
+        rt.begin_frame(HostTime { tick: mask });
+        for i in 0..9 {
+            let sense = rt.sense_id(&format!("bit-{i}")).unwrap();
+            let bit = if mask & (1 << i) == 0 { ZERO } else { ONE };
+            rt.port_writer().set_sense(sense, bit).unwrap();
+        }
+        rt.loom();
+        assert_eq!(signal_out_truthy(&rt, "pair"), mask & 3 == 3);
+        assert_eq!(signal_out_truthy(&rt, "all"), mask == 511);
+        assert_eq!(signal_out_truthy(&rt, "any"), mask != 0);
+    }
+}
+
+#[test]
+fn shared_groups_cannot_hide_a_foreign_wire() {
+    Weave::compose("outer", |outer| {
+        let foreign = outer.bool_input("a")?;
+        let error = Weave::compose("inner", |c| {
+            let a = c.bool_input("a")?;
+            let b = c.bool_input("b")?;
+            c.all("pair", &[&a, &b])?;
+            c.all("wide", &[&foreign, &b, &a])?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, ComposeError::Build(BuildError::ForeignHandle));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn last_uses_source_order_not_value_or_label_order() {
+    let choices = [
+        ("z", 42),
+        ("a", 5),
+        ("w", 30),
+        ("d", 0),
+        ("b", -7),
+        ("c", 2),
+        ("k", -1),
+        ("x", 0),
+    ];
+    let weave = Weave::compose("ordered", |c| {
+        let fallback = c.count_constant("default", 11)?;
+        let mut inputs = Vec::new();
+        for (label, value) in choices {
+            inputs.push((
+                label,
+                c.bool_input(label)?,
+                c.count_constant(format!("{label}-value"), value)?,
+            ));
+        }
+        let rows: Vec<_> = inputs
+            .iter()
+            .map(|(label, bit, value)| (*label, bit, value))
+            .collect();
+        let result = c.last("choose", &fallback, &rows)?;
+        c.signal_out("value-out", "value", &result.out)?;
+        c.signal_out("matched-out", "matched", &result.matched)
+    })
+    .unwrap();
+    for (label, _) in choices {
+        assert!(weave
+            .knots()
+            .iter()
+            .any(|k| k.id == format!("choose/row/{label}") && k.kind == KnotKind::Select));
+    }
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    for mask in 0..256 {
+        rt.begin_frame(HostTime { tick: mask });
+        let mut expected = None;
+        for (i, (label, value)) in choices.iter().enumerate() {
+            let sense = rt.sense_id(label).unwrap();
+            let active = mask & (1 << i) != 0;
+            if active {
+                expected = Some(*value);
+            }
+            rt.port_writer()
+                .set_sense(sense, if active { ONE } else { ZERO })
+                .unwrap();
+        }
+        rt.loom();
+        assert_eq!(
+            signal_out_value(&rt, "value"),
+            from_count(expected.unwrap_or(11)),
+            "mask {mask}"
+        );
+        assert_eq!(
+            signal_out_truthy(&rt, "matched"),
+            expected.is_some(),
+            "mask {mask}"
+        );
+    }
+}
+
+#[test]
+fn last_from_maps_borrowed_terms_and_shares_the_named_pair() {
+    enum Term {
+        A,
+        B,
+        C,
+    }
+    let rows: &[(&str, &[Term], i32)] = &[
+        ("pair", &[Term::A, Term::B], 9),
+        ("extended", &[Term::A, Term::B, Term::C], -3),
+    ];
+    let weave = Weave::compose("mapped", |c| {
+        let fallback = c.count_constant("default", 12)?;
+        let a = c.bool_input("a")?;
+        let b = c.bool_constant("b", true)?;
+        let third = c.bool_input("third")?;
+        let result = c.last_from("table", &fallback, rows, |term| match term {
+            Term::A => &a,
+            Term::B => &b,
+            Term::C => &third,
+        })?;
+        c.signal_out("value-out", "value", &result.out)?;
+        c.signal_out("matched-out", "matched", &result.matched)
+    })
+    .unwrap();
+    assert_eq!(
+        weave
+            .knots()
+            .iter()
+            .filter(|k| k.kind == KnotKind::and2())
+            .count(),
+        2
+    );
+    for id in [
+        "table/condition/pair",
+        "table/value/extended",
+        "table/row/extended",
+    ] {
+        assert!(weave.knots().iter().any(|k| k.id == id));
+    }
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    let a = rt.sense_id("a").unwrap();
+    let third = rt.sense_id("third").unwrap();
+    for (tick, first, last, expected) in [(0, ZERO, ONE, 12), (1, ONE, ZERO, 9), (2, ONE, ONE, -3)]
+    {
+        rt.begin_frame(HostTime { tick });
+        rt.port_writer().set_sense(a, first).unwrap();
+        rt.port_writer().set_sense(third, last).unwrap();
+        rt.loom();
+        assert_eq!(signal_out_value(&rt, "value"), from_count(expected));
+        assert_eq!(signal_out_truthy(&rt, "matched"), first == ONE);
+    }
+}
+
+#[test]
+fn last_keeps_duplicate_label_diagnostics_across_groups() {
+    let error = Weave::compose("duplicate-row", |c| {
+        let bit = c.bool_input("bit")?;
+        c.last(
+            "choose",
+            &bit,
+            &[
+                ("a", &bit, &bit),
+                ("b", &bit, &bit),
+                ("c", &bit, &bit),
+                ("a", &bit, &bit),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(
+        error,
+        ComposeError::Build(BuildError::DuplicateKnotId {
+            knot_id: "choose/row/a".into()
+        })
+    );
+}
+
+#[test]
+fn grouped_last_fits_the_default_budget_with_sixty_three_rows() {
+    let weave = Weave::compose("many", |c| {
+        let fallback = c.count_constant("default", -1)?;
+        let mut inputs = Vec::new();
+        for i in 0..63 {
+            inputs.push((
+                i.to_string(),
+                c.bool_constant(format!("bit-{i}"), i <= 32)?,
+                c.count_constant(format!("value-{i}"), i)?,
+            ));
+        }
+        let rows: Vec<_> = inputs
+            .iter()
+            .map(|(label, bit, value)| (label.as_str(), bit, value))
+            .collect();
+        let result = c.last("many", &fallback, &rows)?;
+        c.signal_out("value-out", "value", &result.out)?;
+        c.signal_out("matched-out", "matched", &result.matched)
+    })
+    .unwrap();
+
+    // Three levels of four: one select per row, 16 + 4 + 1 ORs, and
+    // at most three selects per level on the way to the output.
+    assert_eq!(weave.knots().len(), 127 + 63 + 21 + 2);
+    assert_eq!(weave.threads().len(), 3 * 63 + 63 + 16 + 4 + 2);
+    validate(
+        &weave,
+        &Budget {
+            max_chain_depth: 10,
+            ..Budget::default()
+        },
+    )
+    .unwrap();
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    rt.begin_frame(HostTime { tick: 0 });
+    rt.loom();
+    assert_eq!(signal_out_value(&rt, "value"), from_count(32));
+    assert!(signal_out_truthy(&rt, "matched"));
 }

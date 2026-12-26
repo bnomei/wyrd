@@ -55,5 +55,8 @@
 //! authored, inspectable initial state; presets intentionally cannot set delay
 //! rings, timer cursors, edge history, or RNG stream positions.
 //!
-//! You have completed the tiered examples. Return to the [`examples`](crate::examples)
-//! index or continue into the API reference.
+//! Next: enable `declarations` for Tier E, or return to the [`examples`](crate::examples) index.
+#![cfg_attr(
+    feature = "declarations",
+    doc = "Start with [E01: Dispatch a rescue crew](crate::examples::tier_e::e01_rescue_dispatch)."
+)]

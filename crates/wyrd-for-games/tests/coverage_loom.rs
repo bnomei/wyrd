@@ -4,7 +4,7 @@ mod common;
 
 use common::signal_out_value;
 use wyrd::{
-    from_count, from_level, BindOpts, CalcOp, HostTime, KnotKind, Runtime, Seed, Signal,
+    from_count, from_level, BindOpts, CalcOp, HostTime, KnotKind, PortSlot, Runtime, Seed, Signal,
     SignalDomain, Weave, ONE, ZERO,
 };
 
@@ -181,67 +181,64 @@ fn loom_converts_every_authorable_domain_pair() {
 }
 
 #[test]
-fn loom_stages_four_inbound_values_before_evaluating_and() {
-    let mut builder = Weave::builder("loom-four-input-and").unwrap();
-    let inputs = [
-        builder
-            .knot("input_0", KnotKind::signal_in(SignalDomain::Bool))
-            .unwrap(),
-        builder
-            .knot("input_1", KnotKind::signal_in(SignalDomain::Bool))
-            .unwrap(),
-        builder
-            .knot("input_2", KnotKind::signal_in(SignalDomain::Bool))
-            .unwrap(),
-        builder
-            .knot("input_3", KnotKind::signal_in(SignalDomain::Bool))
-            .unwrap(),
-    ];
-    let and = builder.knot("and", KnotKind::And { arity: 4 }).unwrap();
-    let output = builder
-        .knot(
-            "output",
-            KnotKind::signal_out("all-present", SignalDomain::Bool),
-        )
-        .unwrap();
-
-    for (slot, input) in inputs.iter().enumerate() {
-        let from = builder.output(input, "out").unwrap();
-        let to = builder.input(&and, &format!("in_{slot}")).unwrap();
-        builder.connect(from, to).unwrap();
-    }
-    let from = builder.output(&and, "out").unwrap();
-    let to = builder.input(&output, "in").unwrap();
-    builder.connect(from, to).unwrap();
-
-    let mut runtime = Runtime::bind(builder.build().unwrap(), BindOpts::default()).unwrap();
-    let senses = [
-        runtime.sense_id("input_0").unwrap(),
-        runtime.sense_id("input_1").unwrap(),
-        runtime.sense_id("input_2").unwrap(),
-        runtime.sense_id("input_3").unwrap(),
-    ];
-
-    runtime.begin_frame(HostTime { tick: 0 });
-    {
-        let mut writer = runtime.port_writer();
-        for sense in senses {
-            writer.set_sense(sense, ONE).unwrap();
+fn boolean_gates_preserve_input_slots_in_reverse_thread_order() {
+    for arity in 1..=4 {
+        let mut b = Weave::builder("logic").unwrap();
+        let and = b.knot("and", KnotKind::And { arity }).unwrap();
+        let or = b.knot("or", KnotKind::Or { arity }).unwrap();
+        for slot in (0..arity).rev() {
+            let input = b
+                .knot(format!("x{slot}"), KnotKind::signal_in(SignalDomain::Bool))
+                .unwrap();
+            for gate in [and, or] {
+                let from = b.output(&input, "out").unwrap();
+                let to = b.input(&gate, &format!("in_{slot}")).unwrap();
+                b.connect(from, to).unwrap();
+            }
+        }
+        for (name, gate) in [("all", and), ("any", or)] {
+            let out = b
+                .knot(name, KnotKind::signal_out(name, SignalDomain::Bool))
+                .unwrap();
+            b.connect(
+                b.output(&gate, "out").unwrap(),
+                b.input(&out, "in").unwrap(),
+            )
+            .unwrap();
+        }
+        let mut rt = Runtime::bind(b.build().unwrap(), BindOpts::default()).unwrap();
+        let gates = [
+            rt.required_knot("and").unwrap(),
+            rt.required_knot("or").unwrap(),
+        ];
+        let full = (1u64 << arity) - 1;
+        for bits in 0..=full {
+            let value = |slot: u8| if bits & (1 << slot) != 0 { ONE } else { ZERO };
+            rt.begin_frame(HostTime { tick: bits });
+            for slot in 0..arity {
+                let id = rt.required_sense(&format!("x{slot}")).unwrap();
+                rt.port_writer().set_sense(id, value(slot)).unwrap();
+            }
+            rt.loom();
+            // And/Or alone would not catch a permutation of the inputs.
+            for gate in gates {
+                for slot in 0..arity {
+                    assert_eq!(
+                        rt.get_port_checked(gate, PortSlot::new(slot)),
+                        Ok(value(slot))
+                    );
+                }
+            }
+            assert_eq!(
+                signal_out_value(&rt, "all"),
+                if bits == full { ONE } else { ZERO }
+            );
+            assert_eq!(
+                signal_out_value(&rt, "any"),
+                if bits != 0 { ONE } else { ZERO }
+            );
         }
     }
-    runtime.loom();
-    assert_eq!(signal_out_value(&runtime, "all-present"), ONE);
-
-    runtime.begin_frame(HostTime { tick: 1 });
-    {
-        let mut writer = runtime.port_writer();
-        writer.set_sense(senses[0], ONE).unwrap();
-        writer.set_sense(senses[1], ONE).unwrap();
-        writer.set_sense(senses[2], ONE).unwrap();
-        writer.set_sense(senses[3], ZERO).unwrap();
-    }
-    runtime.loom();
-    assert_eq!(signal_out_value(&runtime, "all-present"), ZERO);
 }
 
 #[test]

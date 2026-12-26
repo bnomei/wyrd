@@ -1,8 +1,8 @@
 //! Compile a validated [`Weave`] into a plan shared by independent [`Runtime`]s.
 //!
-//! Each evaluation step pairs a dispatch tag with direct input copies or a range
-//! of inbound edges. Steps follow topological order, while port rows and delay
-//! storage retain authored knot order for handles and checkpoints.
+//! Steps run in topological order and read source ports in destination slot
+//! order. Port rows and delay storage keep authored knot order so handles and
+//! checkpoints stay independent of the execution plan.
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 
@@ -107,8 +107,7 @@ pub(crate) struct CompiledPlan {
     pub(crate) name_to_id: BTreeMap<String, KnotId>,
     pub(crate) path_names: Vec<String>,
     pub(crate) cmd_names: Vec<String>,
-    /// Edges grouped by destination; steps with three or more inputs refer to a range.
-    pub(crate) inbound_edges: Vec<(KnotId, PortSlot, PortSlot)>,
+    inbound_edge_count: usize,
     /// Absolute indices of unwired input ports, which hold zero in every loom.
     pub(crate) clear_port_idx: Vec<u32>,
     /// Constant knots and the value their output holds in every loom.
@@ -149,7 +148,7 @@ pub struct Runtime {
     pub(crate) tick: u64,
     pub(crate) phase: u8,
     /// Set by every port write outside loom. The next loom then rewrites the unwired
-    /// inputs and constants, which no knot evaluation touches.
+    /// inputs and constants before any step reads them.
     pub(crate) fixed_ports_dirty: bool,
     /// Deterministic xorshift state for Random knots (never zero).
     pub(crate) rng: u64,
@@ -162,8 +161,7 @@ pub(crate) const MAX_PORTS: usize = 8;
 /// Everything loom reads from the plan to settle one knot, so a frame walks one array.
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
-    /// Up to two direct copies in slot order, or one edge range.
-    pub(crate) inputs: [GatherRow; 2],
+    pub(crate) inputs: Inputs,
     /// Pre-specialized dispatch, including wiring-sensitive variants.
     pub(crate) tag: KindTag,
     pub(crate) kid: KnotId,
@@ -171,62 +169,40 @@ pub(crate) struct Step {
     pub(crate) act: u16,
 }
 
-/// One knot's inputs. The low byte is zero for a lone copy into slot 0, PAIR plus a
-/// destination slot for each of two copies, or RANGE plus an edge count for the rest.
-/// Upper 24 bits: absolute source port (u16 knot × 8 + slot) or first edge
-/// (thread budget is u16). Both fit without narrowing the supported graph.
+/// Absolute source ports for the prefix ending at the last wired input.
+///
+/// Width counts slots, including gaps: wiring only slot 2 still needs `Three`.
+/// The catalog limits input slots to 0 through 3. A u16 knot index and three
+/// port bits fit in a u32 on every supported host.
 #[derive(Clone, Copy)]
-pub(crate) struct GatherRow(u32);
+pub(crate) enum Inputs {
+    Unwired,
+    One([u32; 1]),
+    Two([u32; 2]),
+    Three([u32; 3]),
+    Four([u32; 4]),
+}
 
-impl GatherRow {
-    const RANGE: u8 = 0x80;
-    const PAIR: u8 = 0x40;
-
-    /// The second row is read only when the first is one of a pair.
-    pub(crate) fn inputs(start: usize, edges: &[(KnotId, PortSlot, PortSlot)]) -> [Self; 2] {
-        let copy = |&(from, fs, ts): &(KnotId, PortSlot, PortSlot), shape| {
-            Self::pack(
-                usize::from(from) * MAX_PORTS + usize::from(fs),
-                shape | ts.get(),
-            )
-        };
-        match edges {
-            [edge] if edge.2 == PortSlot::new(0) => [copy(edge, 0); 2],
-            // Copying a lone input to another slot twice is cheaper than walking a range.
-            [edge] => [copy(edge, Self::PAIR); 2],
-            [a, b] => {
-                let (low, high) = if a.2 < b.2 { (a, b) } else { (b, a) };
-                [copy(low, Self::PAIR), copy(high, Self::PAIR)]
-            }
-            _ => [Self::pack(start, Self::RANGE | edges.len().min(MAX_PORTS) as u8); 2],
+impl Inputs {
+    fn resolve(kid: KnotId, edges: &[(KnotId, PortSlot, PortSlot)]) -> Self {
+        // A gap before a wired slot (e.g. trigger + payload without enable)
+        // copies its own fixed zero, restored by loom before any step runs.
+        let base = usize::from(kid) * MAX_PORTS;
+        let mut sources = core::array::from_fn(|slot| (base + slot) as u32);
+        let mut width = 0;
+        for &(from, fs, ts) in edges {
+            let slot = usize::from(ts);
+            sources[slot] = (usize::from(from) * MAX_PORTS + usize::from(fs)) as u32;
+            width = width.max(slot + 1);
         }
-    }
-
-    fn pack(address: usize, op: u8) -> Self {
-        Self(((address as u32) << 8) | u32::from(op))
-    }
-
-    pub(crate) fn is_only_slot_zero(self) -> bool {
-        self.0 as u8 == 0
-    }
-
-    pub(crate) fn is_pair(self) -> bool {
-        self.0 as u8 & Self::PAIR != 0
-    }
-
-    /// Source port of a copy or start of an edge range.
-    pub(crate) fn address(self) -> usize {
-        (self.0 >> 8) as usize
-    }
-
-    /// Destination slot of a copy. The mask drops the shape bits and proves the slot is in a row.
-    pub(crate) fn slot(self) -> usize {
-        self.0 as usize % MAX_PORTS
-    }
-
-    /// Edge count of a range.
-    pub(crate) fn range_len(self) -> usize {
-        usize::from(self.0 as u8 & !Self::RANGE)
+        let [a, b, c, _] = sources;
+        match width {
+            0 => Self::Unwired,
+            1 => Self::One([a]),
+            2 => Self::Two([a, b]),
+            3 => Self::Three([a, b, c]),
+            _ => Self::Four(sources),
+        }
     }
 }
 
@@ -572,7 +548,7 @@ impl CompiledWeave {
                 _ => {}
             }
             steps.push(Step {
-                inputs: GatherRow::inputs(start, inbound),
+                inputs: Inputs::resolve(kid, inbound),
                 tag,
                 kid,
                 act: k.path.or(k.cmd).unwrap_or_default(),
@@ -600,7 +576,7 @@ impl CompiledWeave {
                 name_to_id,
                 path_names,
                 cmd_names,
-                inbound_edges,
+                inbound_edge_count: threads.len(),
                 clear_port_idx,
                 constants,
                 steps,
@@ -921,7 +897,7 @@ impl Runtime {
 
     /// Count all bound threads, including inputs copied directly by a step.
     pub fn inbound_edge_count(&self) -> usize {
-        self.plan.inbound_edges.len()
+        self.plan.inbound_edge_count
     }
 
     /// Hot-path port read when `knot`/`slot` are bind-validated (in-range).

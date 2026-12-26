@@ -1,0 +1,16 @@
+[package]
+name = "wyrd-for-games-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Compile named weave! and pattern! declarations for wyrd-for-games"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

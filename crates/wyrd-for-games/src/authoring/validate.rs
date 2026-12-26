@@ -356,18 +356,20 @@ pub(crate) fn validate_def_with_external_inputs(
     validate_indexed_def(def, external, None)
 }
 
-// Only the builder maintains this complete id -> insertion position map.
+/// Validate a complete builder graph with one resolved knot pair per thread,
+/// in the same order. Only the builder guarantees unique knot ids and matching
+/// indices. Decoded definitions and patterns must resolve names here instead.
 pub(super) fn validate_builder_def(
     def: &WeaveDef,
-    names: &BTreeMap<String, u16>,
+    endpoints: &[(u16, u16)],
 ) -> Result<(), ValidationError> {
-    validate_indexed_def(def, &BTreeMap::new(), Some(names))
+    validate_indexed_def(def, &BTreeMap::new(), Some(endpoints))
 }
 
 fn validate_indexed_def(
     def: &WeaveDef,
     external: &BTreeMap<(&str, &str), &str>,
-    names: Option<&BTreeMap<String, u16>>,
+    endpoints: Option<&[(u16, u16)]>,
 ) -> Result<(), ValidationError> {
     if def.id.is_empty() {
         return Err(ValidationError::InvalidWeaveId {
@@ -409,27 +411,31 @@ fn validate_indexed_def(
                 reason: "must be non-empty",
             });
         }
-        if names.is_none() && index.insert(knot.id.as_str(), i).is_some() {
+        if endpoints.is_none() && index.insert(knot.id.as_str(), i).is_some() {
             return Err(ValidationError::DuplicateKnotId {
                 knot_id: knot.id.clone(),
             });
         }
         validate_kind(knot)?;
     }
-    let lookup = |id: &str| match names {
-        Some(names) => names.get(id).copied().map(usize::from),
-        None => index.get(id).copied(),
+    let lookup = |id: &str| {
+        index
+            .get(id)
+            .copied()
+            .ok_or_else(|| ValidationError::UnknownKnot {
+                knot_id: String::from(id),
+            })
     };
     let mut wired_inputs = vec![0u8; def.knots.len()];
     let mut heads = vec![NO_EDGE; def.knots.len()];
     let mut checked = Vec::with_capacity(def.threads.len());
-    for thread in &def.threads {
-        let from = lookup(&thread.from.knot).ok_or_else(|| ValidationError::UnknownKnot {
-            knot_id: thread.from.knot.clone(),
-        })?;
-        let to = lookup(&thread.to.knot).ok_or_else(|| ValidationError::UnknownKnot {
-            knot_id: thread.to.knot.clone(),
-        })?;
+    for (i, thread) in def.threads.iter().enumerate() {
+        let (from, to) = if let Some(pairs) = endpoints {
+            let (from, to) = pairs[i];
+            (usize::from(from), usize::from(to))
+        } else {
+            (lookup(&thread.from.knot)?, lookup(&thread.to.knot)?)
+        };
         let from_slot = check_port(&def.knots[from], &thread.from.port, PortDir::Out)?;
         let to_slot = check_port(&def.knots[to], &thread.to.port, PortDir::In)?;
         let bit = 1u8 << to_slot.get();
@@ -499,10 +505,12 @@ fn validate_indexed_def(
             return Err(ValidationError::Cycle { at_knot });
         }
     }
+    // The builder leaves `index` empty. With every thread checked, only
+    // external pattern inputs require name lookups, and the builder has none.
     infer_domains(
         &def.knots,
         &def.threads,
-        |id| lookup(id).expect("validated endpoint"),
+        |id| index[id],
         external,
         Some(&checked),
     )?;

@@ -43,6 +43,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
         with:
@@ -54,6 +56,14 @@ jobs:
           cargo test -p wyrd-for-games \
             --no-default-features \
             --features "${{ matrix.features }}"
+      - name: Lint and test declarations (${{ matrix.signal }})
+        run: |
+          cargo clippy -p wyrd-for-games --all-targets \
+            --no-default-features \
+            --features "${{ matrix.features }},declarations" -- -D warnings
+          cargo test -p wyrd-for-games \
+            --no-default-features \
+            --features "${{ matrix.features }},declarations"
       - name: Test serde-ron (${{ matrix.signal }})
         run: |
           cargo test -p wyrd-for-games \
@@ -108,6 +118,9 @@ jobs:
           cargo check -p wyrd-for-games \
             --no-default-features \
             --features "alloc,${{ matrix.signal }}"
+          cargo check -p wyrd-for-games \
+            --no-default-features \
+            --features "alloc,${{ matrix.signal }},declarations"
 
   coverage:
     name: coverage (llvm-cov 100%)
@@ -119,18 +132,20 @@ jobs:
           components: llvm-tools-preview
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Coverage f32 core suite (source lines 100%)
+      - name: Coverage f32 core and macros (source lines 100%)
         run: |
           cargo llvm-cov --workspace --exclude wyrd-for-games-bevy \
+            --features wyrd-for-games/declarations \
             --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' \
             --lcov --output-path lcov-f32.info
           bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games/src \
             '(^|/)crates/wyrd-for-games/src/examples/'
+          bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games-macros/src
       - name: Coverage i32 core suite (source lines 100%)
         run: |
           cargo llvm-cov clean --workspace
           cargo llvm-cov -p wyrd-for-games \
-            --no-default-features --features "std,signal-i32" \
+            --no-default-features --features "std,signal-i32,declarations" \
             --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' \
             --lcov --output-path lcov-i32.info
           bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games/src \
@@ -178,6 +193,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Inspect published wyrd-for-games-macros files
+        run: cargo package -p wyrd-for-games-macros --locked --list
       - name: Inspect published wyrd-for-games files
         run: cargo package -p wyrd-for-games --locked --list
       - name: Inspect published wyrd-for-games-bevy files
@@ -187,16 +204,17 @@ jobs:
           cargo test -p wyrd-for-games \
             --doc \
             --no-default-features \
-            --features "std,signal-f32,serde-ron,serde-json,schema" \
+            --features "std,signal-f32,serde-ron,serde-json,schema,declarations" \
             --locked
-      - name: Build wyrd-for-games rustdoc as published
+      - name: Build core and macro rustdoc as published
         env:
           RUSTDOCFLAGS: -D warnings -W missing-docs
         run: |
+          cargo doc -p wyrd-for-games-macros --no-deps --locked
           cargo doc -p wyrd-for-games \
             --no-deps \
             --no-default-features \
-            --features "std,signal-f32,serde-ron,serde-json,schema" \
+            --features "std,signal-f32,serde-ron,serde-json,schema,declarations" \
             --locked
       - name: Build wyrd-for-games-bevy rustdoc as published
         env:

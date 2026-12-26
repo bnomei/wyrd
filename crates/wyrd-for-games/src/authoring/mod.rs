@@ -1,11 +1,9 @@
-//! Author model for Weaves: builder, `weave!` macro, patterns, validate, codecs.
+//! Build and validate immutable [`Weave`] graphs from named knots and ports.
 //!
-//! Graphs are authored with open string knot ids and port names, then validated
-//! into an immutable [`Weave`]. Execution never happens here — bind in
-//! [`crate::Runtime`] consumes the weave into dense buffers.
-//!
-//! Optional features: `serde` on defs, `serde-ron` / `serde-json` for load/save
-//! with validate-on-decode.
+//! Named declarations use [`Composer`] to connect typed wires through
+//! [`WeaveBuilder`]. Decoded definitions enter structural validation directly.
+//! Both paths leave resource limits and execution to [`crate::Runtime::bind`]
+//! and [`crate::Runtime::loom`] respectively.
 
 pub(crate) mod builder;
 pub(crate) mod composer;
@@ -23,8 +21,8 @@ pub(crate) mod serde_json_codec;
 
 pub use builder::{slot_of, InputPort, KnotHandle, OutputPort, PatternInstance, WeaveBuilder};
 pub use composer::{
-    Bool, BoolWire, ComposeError, Composer, Count, CountWire, Level, LevelWire, NumericWireDomain,
-    ThresholdWires, Wire, WireDomain,
+    Bool, BoolWire, ComposeError, Composer, Count, CountWire, Level, LevelWire, MatchWires,
+    NumericWireDomain, ThresholdWires, Wire, WireDomain,
 };
 pub use error::{BuildError, ValidationError};
 pub use pattern::{Pattern, PatternDef, PatternExportDef};

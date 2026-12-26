@@ -1,8 +1,9 @@
-//! Closed static port tables per [`KnotKind`] (D-port-schema).
+//! Static port tables for each [`KnotKind`].
 //!
-//! Author strings (`"in"`, `"out"`, …) resolve to dense [`PortSlot`] values
-//! used by validate, builder endpoint checks, and bind. Unsupported And/Or
-//! arities return an empty table so validate can reject them.
+//! Builder checks, validation and binding resolve names to the same dense
+//! [`PortSlot`] values. Inputs occupy the first slots so a compiled step can
+//! gather them without overwriting outputs. Unsupported And/Or arities yield
+//! an empty table for validation to reject.
 
 use crate::foundation::ids::PortSlot;
 use crate::foundation::kind::{KnotKind, SignalDomain, TimerMode};
@@ -41,10 +42,10 @@ pub enum PortDomain {
 }
 
 const fn pin(slot: u8, name: &'static str, required: bool) -> PortInfo {
-    // Structural validation uses one u8 of wired input slots per knot.
+    // The bound input row is narrower than validation's u8 mask.
     assert!(
-        slot < 8,
-        "widen the wired-input mask before adding this input"
+        slot < 4,
+        "widen the compiled input row before adding this input"
     );
     PortInfo {
         slot: PortSlot::new(slot),

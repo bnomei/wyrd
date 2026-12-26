@@ -1,8 +1,9 @@
-//! Build-time and validate-time errors for author graphs.
+//! Errors from wiring and validating author graphs.
 //!
-//! [`ValidationError`] means a definition cannot become a [`crate::Weave`].
-//! [`BuildError`] covers handle misuse and authoring mistakes before that final
-//! validation step (including wrapped validation failures from `build`).
+//! Builders report individual wiring mistakes as [`BuildError`] and reject
+//! invalid graph definitions with [`ValidationError`]. The authoring macros
+//! expose both through `BuildError`, preserving the validation details in
+//! [`BuildError::Validation`].
 
 use core::fmt;
 
@@ -287,7 +288,7 @@ impl fmt::Display for ValidationError {
     }
 }
 
-/// An authoring operation failed before final graph validation.
+/// An authoring operation failed, including final validation in a macro-built graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BuildError {
@@ -372,6 +373,15 @@ pub enum BuildError {
 impl From<ValidationError> for BuildError {
     fn from(value: ValidationError) -> Self {
         Self::Validation(value)
+    }
+}
+
+impl From<crate::ComposeError> for BuildError {
+    fn from(value: crate::ComposeError) -> Self {
+        match value {
+            crate::ComposeError::Build(error) => error,
+            crate::ComposeError::Validation(error) => Self::Validation(error),
+        }
     }
 }
 

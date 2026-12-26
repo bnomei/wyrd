@@ -173,10 +173,10 @@ the Bevy adapter.
 | [`wyrd-for-games`](https://crates.io/crates/wyrd-for-games) | The engine-neutral `wyrd` crate: signals, authoring, validation, binding, runtime, and headless hosts |
 | [`wyrd-for-games-bevy`](https://crates.io/crates/wyrd-for-games-bevy) | The `wyrd_bevy` crate: Bevy 0.20 scheduling and host-integration helpers for the `f32` path |
 
-The dependency direction stays one-way:
+The dependency direction stays one-way. The optional compiler runs on the build host:
 
 ```text
-wyrd-for-games-bevy → wyrd-for-games
+wyrd-for-games-bevy → wyrd-for-games → wyrd-for-games-macros (declarations only)
 ```
 
 ## Author graphs
@@ -189,6 +189,10 @@ Choose the authoring surface by how much topology is known up front:
 - Use `pattern!` when that fixed topology is a reusable fragment with named inputs and outputs.
   It lowers to the same validated `Pattern` model, so a pattern can be included by a weave or
   builder without a second runtime representation.
+- Enable `declarations` for [named weaves and patterns](crates/wyrd-for-games/src/examples/tier_e/).
+  Write typed `senses`, reusable `patterns`, expressions and ordered choices. `director::bind()`
+  resolves the handles once. Call `eval` for independent decisions or use `mode: persistent;`
+  for explicit sampling and settling.
 - Implement `Recipe` when a graph is reusable by a host. Its associated `Ports` type resolves the
   recipe's `SenseId`, `HostPathId`, and `CmdId` handles once after bind; `RecipeInstance` keeps
   them tied to the runtime that created them.
@@ -245,8 +249,8 @@ host-owned `Door` component, and emits confirmations when the component changes.
 
 ## Learn through tiered examples
 
-[`wyrd::examples`](https://docs.rs/wyrd-for-games/latest/wyrd/examples/) presents 22 ordered,
-human-readable lessons. Each lesson is a complete Rustdoc example checked as a doctest; the core
+[`wyrd::examples`](https://docs.rs/wyrd-for-games/latest/wyrd/examples/) presents ordered,
+executable lessons. Each lesson is a complete Rustdoc example checked as a doctest; the core
 API example in this README remains the intentionally duplicated quickstart.
 
 | Tier | Focus | Lessons |
@@ -255,12 +259,13 @@ API example in this README remains the intentionally duplicated quickstart.
 | **B** | Reusable Weaves | Monostable Pattern, two-plate door, Flag, Counter threshold, Delay |
 | **C** | Game-logic patterns | Latches, timers, cooldowns, Threshold, Map, Digitize, OnStart, Emit, Or, typed Composer |
 | **D** | Chamber-scale composition | Multi-object latch, moving-host target, and one-shot room-transition request |
+| **E** | Named declarations | [Rescue dispatch](crates/wyrd-for-games/src/examples/tier_e/e01_rescue_dispatch.rs), [delivery rates](crates/wyrd-for-games/src/examples/tier_e/e02_delivery_table.rs), [timed lock](crates/wyrd-for-games/src/examples/tier_e/e03_canal_lock.rs) |
 
 Check the complete ladder with the same features used by docs.rs:
 
 ```bash
 cargo test -p wyrd-for-games --doc --no-default-features \
-  --features "std,signal-f32,serde-ron,serde-json,schema" --locked
+  --features "std,signal-f32,serde-ron,serde-json,schema,declarations" --locked
 ```
 
 Start at Tier A and work forward, or choose the smallest lesson matching the rule you need. The
@@ -277,6 +282,7 @@ Enable exactly one of `signal-f32` and `signal-i32`.
 | `alloc` | `wyrd-for-games` | Heap-backed graph/runtime storage without `std` |
 | `signal-f32` (default) | `wyrd-for-games` | Floating-point signal path; uses `libm` for `no_std` square root |
 | `signal-i32` | `wyrd-for-games` | Q16 integer signal path for constrained hosts |
+| `declarations` | `wyrd-for-games` | Named `weave!` and `pattern!` modules with typed bindings, including `no_std` + `alloc` hosts |
 | `serde` | `wyrd-for-games` | Serde derives for author definitions |
 | `serde-ron` | `wyrd-for-games` | RON load/save with validation on load |
 | `serde-json` | `wyrd-for-games` | JSON load/save with validation on load |
@@ -292,8 +298,8 @@ CI verifies both numeric paths, codecs, runtime `no_std` builds, and Bevy.
 
 The public Rust API follows [Cargo's SemVer compatibility rules](https://doc.rust-lang.org/cargo/reference/semver.html).
 Before a release, CI compares the current API with the latest published packages and builds the
-configured docs.rs feature surfaces. The publish workflow creates and verifies both package
-artifacts before publishing in dependency order.
+configured docs.rs feature surfaces. The publish workflow verifies the package artifacts before
+publishing the optional compiler, core and Bevy adapter in dependency order.
 
 `WeaveDef` and `PatternDef` are validated authoring formats, but their serialized representation is
 not yet a cross-minor compatibility promise. [`RuntimeState`](crates/wyrd-for-games/src/runtime_impl/runtime_state.rs)

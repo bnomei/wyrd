@@ -1,18 +1,20 @@
-//! Typed, closure-scoped authoring for dynamically generated [`Weave`](crate::Weave)s.
+//! Compose typed wires into a [`Weave`](crate::Weave) from host data or named declarations.
 //!
-//! [`Weave::compose`](crate::Weave::compose) is deliberately a thin layer over
-//! [`WeaveBuilder`](crate::WeaveBuilder): it gives common graph operations
-//! domain-typed wires while retaining [`Composer::knot`] and
-//! [`Composer::thread`] for every catalog operation.
+//! [`Weave::compose`](crate::Weave::compose) scopes wires and shared Boolean
+//! groups to one builder. Reductions and ordered choices emit ordinary catalog
+//! knots, so validation and binding see the full cost of the expanded graph.
 
+use alloc::format;
 use core::marker::PhantomData;
+use std::vec::Vec;
 
+use crate::authoring::pattern::prefixed;
 use crate::authoring::{
     BuildError, InputPort, KnotHandle, OutputPort, Pattern, PatternInstance, ValidationError,
     Weave, WeaveBuilder,
 };
 use crate::foundation::{
-    CalcOp, CompareOp, FlagPriority, KnotKind, Signal, SignalDomain, TimerMode,
+    ports_of, CalcOp, CompareOp, FlagPriority, KnotKind, Signal, SignalDomain, TimerMode,
 };
 
 /// Error produced while composing a generated weave.
@@ -87,11 +89,21 @@ impl NumericWireDomain for Count {}
 
 /// A typed output wire owned by the active [`Composer`].
 ///
-/// It can be cloned to intentionally fan out to several downstream knots.
-#[derive(Clone, Debug)]
+/// Cloning reuses the same output port. Each downstream connection counts
+/// toward that knot's fan-out, and the clone still belongs to this composer.
+#[derive(Debug)]
 pub struct Wire<D: WireDomain> {
     port: OutputPort,
     marker: PhantomData<D>,
+}
+
+impl<D: WireDomain> Clone for Wire<D> {
+    fn clone(&self) -> Self {
+        Self {
+            port: self.port.clone(),
+            marker: PhantomData,
+        }
+    }
 }
 
 impl<D: WireDomain> Wire<D> {
@@ -108,6 +120,18 @@ pub type LevelWire = Wire<Level>;
 /// Count wire alias used by composition examples and helpers.
 pub type CountWire = Wire<Count>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reduction {
+    All,
+    Any,
+}
+
+struct BoolGroup {
+    op: Reduction,
+    inputs: Vec<OutputPort>,
+    out: BoolWire,
+}
+
 /// Dynamic graph composer scoped to one generated [`Weave`].
 ///
 /// Use typed helpers for common semantic operations. For an operation that has
@@ -116,12 +140,14 @@ pub type CountWire = Wire<Count>;
 /// retain the complete catalog and its diagnostics.
 pub struct Composer {
     builder: WeaveBuilder,
+    groups: Vec<BoolGroup>,
 }
 
 impl Composer {
     pub(crate) fn new(id: impl Into<std::string::String>) -> Result<Self, BuildError> {
         Ok(Self {
             builder: WeaveBuilder::new(id)?,
+            groups: Vec::new(),
         })
     }
 
@@ -259,6 +285,22 @@ impl Composer {
         b: &BoolWire,
     ) -> Result<BoolWire, BuildError> {
         self.binary(id, KnotKind::or2(), a, b, "in_0", "in_1")
+    }
+
+    /// Require every input to be true. An empty list yields true; a lone wire
+    /// passes through without creating a knot named `id`.
+    ///
+    /// Wider lists group adjacent pairs, then up to four results at a time.
+    /// The composer can reuse a group with the same operation and ordered
+    /// inputs. Separate named roots keep their own ids.
+    pub fn all(&mut self, id: &str, inputs: &[&BoolWire]) -> Result<BoolWire, BuildError> {
+        self.reduce(id, Reduction::All, inputs.iter().copied())
+    }
+
+    /// Require at least one true input. An empty list yields false; a lone
+    /// wire passes through. Wider lists share groups as in [`Self::all`].
+    pub fn any(&mut self, id: &str, inputs: &[&BoolWire]) -> Result<BoolWire, BuildError> {
+        self.reduce(id, Reduction::Any, inputs.iter().copied())
     }
 
     /// Boolean exclusive-or.
@@ -532,6 +574,96 @@ impl Composer {
         self.typed_output(&knot, "out")
     }
 
+    /// Select the last matching `(label, condition, value)` row in slice order.
+    ///
+    /// A later match can lower the result. Even a row that returns the same
+    /// value as `fallback` sets [`matched`](MatchWires::matched) to true.
+    /// If no row matches, including when `rows` is empty, the result is
+    /// `fallback` with `matched` false. Grouping rows shortens long chains
+    /// without changing their priority.
+    ///
+    /// # Errors
+    ///
+    /// Each label names a select under `id/row/`. Repeated labels return
+    /// [`BuildError::DuplicateKnotId`]. All connections follow the same
+    /// ownership and domain checks as [`Self::thread`].
+    pub fn last<D: WireDomain>(
+        &mut self,
+        id: &str,
+        fallback: &Wire<D>,
+        rows: &[(&str, &BoolWire, &Wire<D>)],
+    ) -> Result<MatchWires<D>, BuildError> {
+        // The fallback occupies the first slot, but never contributes a match.
+        let mut layer = Vec::with_capacity(rows.len() + 1);
+        layer.push(("", None, fallback.clone()));
+        for &(label, condition, value) in rows {
+            layer.push((label, Some(condition.clone()), value.clone()));
+        }
+        self.last_layer(id, layer)
+    }
+
+    /// Build an ordered count choice from borrowed `(label, terms, count)` rows.
+    ///
+    /// `fact` maps terms to Boolean wires during composition. A row matches
+    /// when [`Self::all`] of its terms hold, so an empty term list always
+    /// matches. Priority and label rules follow [`Self::last`]. The graph
+    /// retains neither the table nor the callback. Rebuild to change the rows.
+    pub fn last_from<'a, F>(
+        &mut self,
+        id: &str,
+        fallback: &CountWire,
+        rows: &[(&str, &[F], i32)],
+        fact: impl Fn(&F) -> &'a BoolWire,
+    ) -> Result<MatchWires<Count>, BuildError> {
+        let mut layer = Vec::with_capacity(rows.len() + 1);
+        layer.push(("", None, fallback.clone()));
+        let conditions = prefixed(id, "condition");
+        let values = prefixed(id, "value");
+        for &(label, terms, count) in rows {
+            let name = prefixed(&conditions, label);
+            let condition = self.reduce(&name, Reduction::All, terms.iter().map(&fact))?;
+            let value = self.count_constant(prefixed(&values, label), count)?;
+            layer.push((label, Some(condition), value));
+        }
+        self.last_layer(id, layer)
+    }
+
+    fn last_layer<D: WireDomain>(
+        &mut self,
+        id: &str,
+        mut layer: Vec<(&str, Option<BoolWire>, Wire<D>)>,
+    ) -> Result<MatchWires<D>, BuildError> {
+        let row_id = prefixed(id, "row");
+        let matched_id = prefixed(id, "matched");
+        let mut bits = Vec::with_capacity(4);
+        let mut depth = 0;
+        loop {
+            let root = layer.len() <= 4;
+            let mut next = Vec::with_capacity(layer.len().div_ceil(4));
+            for (index, group) in layer.chunks(4).enumerate() {
+                // A group's first value is provisional: the parent selects it
+                // only when at least one condition in the group was true.
+                let mut out = group[0].2.clone();
+                for (label, condition, value) in &group[1..] {
+                    let bit = condition
+                        .as_ref()
+                        .expect("only the first slot is a fallback");
+                    out = self.select(prefixed(&row_id, label), bit, &out, value)?;
+                }
+                bits.clear();
+                bits.extend(group.iter().filter_map(|row| row.1.clone()));
+                let subgroup = (!root).then_some((depth, index));
+                let matched = self.bool_group(&matched_id, Reduction::Any, &bits, subgroup)?;
+                if root {
+                    return Ok(MatchWires { out, matched });
+                }
+                next.push((group[0].0, Some(matched), out));
+            }
+            layer = next;
+            depth += 1;
+        }
+    }
+
     /// Explicitly convert one typed domain to another.
     pub fn convert<F: WireDomain, T: WireDomain>(
         &mut self,
@@ -551,6 +683,76 @@ impl Composer {
         let knot = self.knot(id, KnotKind::emit_command(name))?;
         let input = self.input(&knot, "trigger")?;
         self.thread(trigger.port(), &input)
+    }
+
+    fn reduce<'a>(
+        &mut self,
+        id: &str,
+        op: Reduction,
+        inputs: impl Iterator<Item = &'a BoolWire>,
+    ) -> Result<BoolWire, BuildError> {
+        let mut layer: Vec<_> = inputs.cloned().collect();
+        let mut width = 2;
+        let mut depth = 0;
+        while layer.len() > width {
+            let mut next = Vec::with_capacity(layer.len().div_ceil(width));
+            for (index, group) in layer.chunks(width).enumerate() {
+                next.push(self.bool_group(id, op, group, Some((depth, index)))?);
+            }
+            layer = next;
+            depth += 1;
+            width = 4;
+        }
+        self.bool_group(id, op, &layer, None)
+    }
+
+    fn bool_group(
+        &mut self,
+        id: &str,
+        op: Reduction,
+        inputs: &[BoolWire],
+        subgroup: Option<(usize, usize)>,
+    ) -> Result<BoolWire, BuildError> {
+        match inputs {
+            [] => return self.bool_constant(id, op == Reduction::All),
+            [one] => return Ok(one.clone()),
+            _ => {}
+        }
+
+        // Ports include builder ownership and output name. A named root may
+        // supply a later subgroup, but never replaces another named root.
+        let cached = self.groups.iter().position(|group| {
+            group.op == op && group.inputs.iter().eq(inputs.iter().map(Wire::port))
+        });
+        let name = match subgroup {
+            Some((depth, index)) => {
+                if let Some(existing) = cached {
+                    return Ok(self.groups[existing].out.clone());
+                }
+                format!("{id}/{depth}/{index}")
+            }
+            None => id.into(),
+        };
+        let arity = inputs.len() as u8;
+        let kind = match op {
+            Reduction::All => KnotKind::And { arity },
+            Reduction::Any => KnotKind::Or { arity },
+        };
+        let ports = ports_of(&kind);
+        let knot = self.knot(name, kind)?;
+        for (wire, port) in inputs.iter().zip(ports) {
+            let target = self.input(&knot, port.name)?;
+            self.thread(wire.port(), &target)?;
+        }
+        let out: BoolWire = self.typed_output(&knot, "out")?;
+        if cached.is_none() {
+            self.groups.push(BoolGroup {
+                op,
+                inputs: inputs.iter().map(|wire| wire.port.clone()).collect(),
+                out: out.clone(),
+            });
+        }
+        Ok(out)
     }
 
     fn source<D: WireDomain>(
@@ -625,4 +827,13 @@ pub struct ThresholdWires {
     pub crossed_up: BoolWire,
     /// One-frame falling threshold crossing.
     pub crossed_down: BoolWire,
+}
+
+/// Outputs of an ordered [`Composer::last`] selection.
+#[derive(Clone, Debug)]
+pub struct MatchWires<D: WireDomain> {
+    /// Last matching value, or the fallback if no row matched.
+    pub out: Wire<D>,
+    /// Whether any condition was true, independent of the selected value.
+    pub matched: BoolWire,
 }

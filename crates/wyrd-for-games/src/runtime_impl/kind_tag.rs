@@ -1,7 +1,8 @@
 //! Specialize knot operations at bind time using their wiring and numeric mode.
 //!
-//! Tags capture which optional inputs are wired and how to scale Map and
-//! Digitize values. Constants, SignalIn and OnStart bypass dispatch entirely.
+//! Tags encode Boolean gate width, optional wiring and numeric scaling so
+//! each settle can use fixed port slots. Zero-tick delays share the identity
+//! operation. Constants, SignalIn and OnStart bypass dispatch entirely.
 
 #[cfg(feature = "signal-i32")]
 use crate::foundation::signal::div_u64;
@@ -229,12 +230,13 @@ fn gcd_u32(mut lhs: u32, mut rhs: u32) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum KindTag {
     Not,
-    And {
-        arity: u8,
-    },
-    Or {
-        arity: u8,
-    },
+    Truthy,
+    And2,
+    And3,
+    And4,
+    Or2,
+    Or3,
+    Or4,
     RisingFromZero,
     Compare {
         op: CompareOp,
@@ -252,6 +254,7 @@ pub(crate) enum KindTag {
     TimerFedCountdown {
         ticks: u16,
     },
+    /// A nonempty ring. Bind assigns its offset in checkpoint order.
     Delay {
         ticks: u16,
         offset: u16,
@@ -341,13 +344,10 @@ pub(crate) enum KindTag {
     },
     SqrtLevel,
     SqrtCount,
-    ConvertBoolToLevel,
+    Identity,
     ConvertBoolToCount,
-    ConvertLevelToBool,
     ConvertLevelToCount,
-    ConvertCountToBool,
     ConvertCountToLevel,
-    ConvertIdentity,
     Xor,
     FallingToZero,
     Change,
@@ -371,8 +371,14 @@ impl KindTag {
                 return None;
             }
             KnotKind::Not => KindTag::Not,
-            KnotKind::And { arity } => KindTag::And { arity: *arity },
-            KnotKind::Or { arity } => KindTag::Or { arity: *arity },
+            // Validation restricts both gates to 1..=4. Resolve the output slot here.
+            KnotKind::And { arity: 1 } | KnotKind::Or { arity: 1 } => KindTag::Truthy,
+            KnotKind::And { arity: 2 } => KindTag::And2,
+            KnotKind::And { arity: 3 } => KindTag::And3,
+            KnotKind::And { .. } => KindTag::And4,
+            KnotKind::Or { arity: 2 } => KindTag::Or2,
+            KnotKind::Or { arity: 3 } => KindTag::Or3,
+            KnotKind::Or { .. } => KindTag::Or4,
             KnotKind::RisingFromZero => KindTag::RisingFromZero,
             KnotKind::Compare { op, rhs_const, .. } => KindTag::Compare {
                 op: *op,
@@ -390,6 +396,7 @@ impl KindTag {
                 TimerMode::PulseHold => KindTag::TimerPulseHold { ticks: *ticks },
                 TimerMode::FedCountdown => KindTag::TimerFedCountdown { ticks: *ticks },
             },
+            KnotKind::Delay { ticks: 0 } => KindTag::Identity,
             // Bind assigns a checked offset to each nonempty ring.
             KnotKind::Delay { ticks } => KindTag::Delay {
                 ticks: *ticks,
@@ -462,13 +469,12 @@ impl KindTag {
                 max: *max,
             },
             KnotKind::Convert { from, to } => match (from, to) {
-                (SignalDomain::Bool, SignalDomain::Level) => KindTag::ConvertBoolToLevel,
                 (SignalDomain::Bool, SignalDomain::Count) => KindTag::ConvertBoolToCount,
-                (SignalDomain::Level, SignalDomain::Bool) => KindTag::ConvertLevelToBool,
+                (SignalDomain::Level | SignalDomain::Count, SignalDomain::Bool) => KindTag::Truthy,
                 (SignalDomain::Level, SignalDomain::Count) => KindTag::ConvertLevelToCount,
-                (SignalDomain::Count, SignalDomain::Bool) => KindTag::ConvertCountToBool,
                 (SignalDomain::Count, SignalDomain::Level) => KindTag::ConvertCountToLevel,
-                _ => KindTag::ConvertIdentity,
+                // Bool to Level and same-domain conversions preserve the bits.
+                _ => KindTag::Identity,
             },
             KnotKind::SignalOut { .. } => KindTag::SignalOut,
             KnotKind::EmitCommand { .. } => KindTag::EmitCommand {
@@ -580,7 +586,7 @@ mod tests {
                 &KnotKind::convert(SignalDomain::Level, SignalDomain::Level),
                 |_| false
             ),
-            Some(KindTag::ConvertIdentity)
+            Some(KindTag::Identity)
         ));
     }
 }

@@ -1,18 +1,31 @@
-//! [`pattern!`](crate::pattern) and [`weave!`](crate::weave) turn declarations into
-//! validated graphs. Rust resolves binding names; the builder checks port names
-//! and wiring. Thread lists expand by repetition so their length does not consume
+//! Entry points for [`pattern!`](crate::pattern) and [`weave!`](crate::weave).
+//!
+//! A leading `mod` selects the optional declarations compiler. Expression
+//! forms expand here by repetition, so a longer thread list does not consume
 //! the caller's macro recursion budget.
 
-/// Builds and validates a reusable [`Pattern`](crate::Pattern).
+/// Declares a reusable graph fragment.
 ///
-/// The declaration order is `id`, optional `numeric`, `knots`, `exports`, then
+/// # Named pattern
+///
+/// With `declarations`, `pattern! { mod route { ... } }` generates a module
+/// with typed `Inputs`, `Outputs` and `compose`. Declare `id`, `senses`, optional
+/// `patterns`, `knots` and `exports`. A named weave supplies wires for the senses
+/// and uses the exported wires directly, without an extra runtime or host ports.
+/// Each instance name prefixes its knots. If `route` exports `ready`, later
+/// expressions can read `inland.ready` from `inland = route { ... };`.
+///
+/// # Expression form
+///
+/// The expression form builds a [`Pattern`](crate::Pattern) without any extra
+/// feature. Its order is `id`, optional `numeric`, `knots`, `exports`, then
 /// `threads`. Exports name input and output ports that the enclosing
 /// [`weave!`](crate::weave) can connect through `in(name)` and `out(name)`.
 /// Knot aliases control the authored ids used by exports and threads.
 ///
-/// The macro evaluates each expression once in source order and delegates all
-/// structural and export validation to [`Pattern::try_from`](crate::Pattern).
-/// It returns `Result<Pattern, BuildError>`.
+/// Rust evaluates each expression once in source order. The result is a
+/// `Result<Pattern, BuildError>` after [`Pattern::try_from`](crate::Pattern)
+/// checks the graph and its exports.
 ///
 /// ```
 /// use wyrd::{pattern, KnotKind, Pattern};
@@ -34,8 +47,16 @@
 ///     }
 /// }
 /// ```
+#[cfg_attr(
+    feature = "declarations",
+    doc = "See [E01](crate::examples::tier_e::e01_rescue_dispatch) for a named pattern with two instances."
+)]
 #[macro_export]
 macro_rules! pattern {
+    { $vis:vis mod $name:ident { $($body:tt)* } } => {
+        $crate::__declare! { $crate pattern $vis mod $name { $($body)* } }
+    };
+
     {
         id: $id:expr;
         numeric: $numeric:expr;
@@ -158,15 +179,34 @@ macro_rules! __pattern_expand {
     }};
 }
 
-/// Builds and validates a [`Weave`](crate::Weave) with the typed graph API.
+/// Declares a [`Weave`](crate::Weave) with the typed graph API.
 ///
-/// The declaration order is `id`, optional `numeric`, `knots`, optional
-/// `patterns`, then `threads`. Knot ports use identifier syntax (`source.out`),
-/// while pattern exports use `out(expr)` and `in(expr)`.
+/// # Named weave
 ///
-/// The macro is deliberately only syntax sugar: expressions are evaluated once
-/// in source order and all endpoint and graph checks are performed by
-/// [`WeaveBuilder`](crate::WeaveBuilder).
+/// With `declarations`, `weave! { pub mod director { ... } }` generates
+/// `director::bind()` and typed `Senses` and `Signals`. Declare `id`, optional
+/// `mode: persistent;`, `senses`, optional `patterns`, `knots` and `threads`.
+/// Write knots in dependency order. Expressions build wires, so both arms of
+/// `if` settle and every row of [`last`](crate::Composer::last) participates.
+/// Read `.matched` separately from `.out` to distinguish a zero-valued match
+/// from a zero fallback.
+///
+/// Use `director::weave()` to inspect the graph before binding. Reuse the
+/// result of `director::bind()` or `director::bind_with(opts)` across calls to
+/// `eval(time, &senses)`, even for several candidates on the same tick.
+/// Persistent graphs expose `sample`, `loom` and `signals` instead. Connect
+/// explicit `KnotKind` ports in `threads` and apply commands from the outbox
+/// before the next sample clears it.
+///
+/// # Expression form
+///
+/// This form needs no additional feature. Declare `id`, optional `numeric`,
+/// `knots`, optional `patterns`, then `threads`. Knot ports use identifier
+/// syntax (`source.out`), while pattern exports use `out(expr)` and `in(expr)`.
+///
+/// Rust evaluates each expression once in source order. The result is a
+/// `Result<Weave, BuildError>` after [`WeaveBuilder`](crate::WeaveBuilder)
+/// checks the endpoints and graph structure.
 ///
 /// ```
 /// use wyrd::{weave, BuildError, KnotKind, SignalDomain, Weave};
@@ -186,8 +226,16 @@ macro_rules! __pattern_expand {
 ///     }
 /// }
 /// ```
+#[cfg_attr(
+    feature = "declarations",
+    doc = "See [Tier E](crate::examples::tier_e) for named declarations and runnable examples."
+)]
 #[macro_export]
 macro_rules! weave {
+    { $vis:vis mod $name:ident { $($body:tt)* } } => {
+        $crate::__declare! { $crate weave $vis mod $name { $($body)* } }
+    };
+
     {
         id: $id:expr;
         numeric: $numeric:expr;

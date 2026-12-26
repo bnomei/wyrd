@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "crates/wyrd-for-games",
     "crates/wyrd-for-games-bevy",
+    "crates/wyrd-for-games-macros",
 ]
 default-members = [
     "crates/wyrd-for-games",
     "crates/wyrd-for-games-bevy",
+    "crates/wyrd-for-games-macros",
 ]
 # The Moirai bridge is a Wyrd-owned integration harness with sibling path
 # dependencies.  It intentionally has its own workspace and is never part of
@@ -22,6 +24,7 @@ rust-version = "1.75"
 
 [workspace.dependencies]
 wyrd-for-games = { path = "crates/wyrd-for-games", version = "0.7.0", default-features = false }
+wyrd-for-games-macros = { path = "crates/wyrd-for-games-macros", version = "=0.7.0" }
 no-std-compat = { version = "0.4", default-features = false }
 libm = { version = "0.2.16", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

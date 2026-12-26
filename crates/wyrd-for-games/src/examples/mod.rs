@@ -11,6 +11,7 @@
 //! | [`tier_b`] | Reusable patterns and common stateful building blocks |
 //! | [`tier_c`] | Puzzle-oriented compositions and typed generation |
 //! | [`tier_d`] | A chamber-sized graph with host-owned world effects |
+//! | `tier_e` | Named decisions, rule tables and persistent machinery (feature `declarations`) |
 //!
 //! Wyrd decides signals and emits requests. Your game remains responsible for
 //! movement, collision, animation, scene changes, and persistence.
@@ -19,3 +20,5 @@ pub mod tier_a;
 pub mod tier_b;
 pub mod tier_c;
 pub mod tier_d;
+#[cfg(feature = "declarations")]
+pub mod tier_e;
