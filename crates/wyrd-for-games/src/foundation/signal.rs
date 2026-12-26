@@ -1,8 +1,8 @@
-//! Monomorphic [`Signal`] wire type: feature-selected `f32` or i32 Q16.
+//! Encode graph values as `f32` or Q16 `i32` signals.
 //!
-//! Exactly one of `signal-f32` / `signal-i32` must be enabled. Truthiness is
-//! non-zero. Author helpers (`from_level`, `from_count`) convert into the active
-//! path; path-local mul/div/sat ops live here but graphs should prefer `Calc`.
+//! Select exactly one signal feature. On the integer path, levels and Boolean
+//! true use Q16 scaling while whole counts keep their unscaled integer value.
+//! Both paths treat any nonzero value as truthy.
 
 #[cfg(all(feature = "signal-f32", feature = "signal-i32"))]
 compile_error!("enable exactly one of: feature \"signal-f32\", feature \"signal-i32\"");
@@ -50,7 +50,9 @@ pub fn is_truthy(s: Signal) -> bool {
 pub fn from_bool(value: bool) -> Signal {
     #[cfg(feature = "signal-f32")]
     {
-        f32::from_bits(u32::from(value) * ONE.to_bits())
+        // Integer conversion lets the compiler batch adjacent Boolean senses
+        // without branching on each host fact.
+        f32::from(u8::from(value))
     }
     #[cfg(feature = "signal-i32")]
     {
@@ -58,7 +60,8 @@ pub fn from_bool(value: bool) -> Signal {
     }
 }
 
-/// Whole count into Signal bits (not Q-scaled on i32).
+/// Encode an unscaled whole count. The f32 path rounds large integers and
+/// caps the result at the largest representable count within the i32 range.
 #[inline]
 pub fn from_count(n: i32) -> Signal {
     #[cfg(feature = "signal-f32")]
@@ -74,7 +77,7 @@ pub fn from_count(n: i32) -> Signal {
     }
 }
 
-/// Author level ~0..=1 into Signal.
+/// Encode a level without clamping it to the unit interval.
 #[inline]
 pub fn from_level(x: f32) -> Signal {
     #[cfg(feature = "signal-f32")]

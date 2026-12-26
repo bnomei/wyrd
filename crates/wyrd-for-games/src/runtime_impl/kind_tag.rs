@@ -1,8 +1,8 @@
-//! Specialize knot operations at bind time using their wiring and numeric mode.
+//! Classify knots for scheduling and specialize arithmetic at bind time.
 //!
-//! Operations encode Boolean gate width, numeric domain and scaling so each
-//! settle can use a fixed number of inputs. Zero-tick delays share the identity
-//! operation. Constants, SignalIn and OnStart bypass dispatch entirely.
+//! Pure runs specialize by operation, gate width and numeric domain. Steps
+//! handle knot state, commands and arithmetic plans. `SignalOut` needs only
+//! a source slot and a path, so it bypasses step dispatch.
 
 #[cfg(feature = "signal-i32")]
 use crate::foundation::signal::div_u64;
@@ -162,7 +162,8 @@ impl I32MapPlan {
     }
 }
 
-/// Exact i32 quantizer. Bind collapses ranges that always yield `out_min` to a single point.
+/// Integer quantizer. Bind collapses a zero input span or `steps <= 1`
+/// to a single point so the endpoint checks bypass both divisions.
 #[cfg(feature = "signal-i32")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct I32DigitizePlan {
@@ -177,7 +178,6 @@ pub(crate) struct I32DigitizePlan {
 impl I32DigitizePlan {
     #[inline]
     pub(crate) fn digitize(self, input: Signal) -> Signal {
-        // Inputs often rest at an end of the range, where the output is authored.
         if input <= self.in_min {
             return self.out_min;
         }
@@ -222,13 +222,13 @@ fn gcd_u32(mut lhs: u32, mut rhs: u32) -> u32 {
     lhs
 }
 
-/// Stateless operation from 1 to 4 input values to one output.
+/// Dispatch loop for a run of scheduled operations. Kinds before [`Self::Scan`]
+/// are fixed-width pure operations with one output each.
 ///
-/// Loom settles consecutive knots with the same operation in one loop. The
-/// declaration order is the order in which ready runs settle, so operations
-/// that feed most others come first.
+/// Derived ordering sets the execution order within a dependency round.
+/// A reader whose kind sorts before its producer needs another round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PureOp {
+pub(crate) enum RunKind {
     Eq,
     Ne,
     Lt,
@@ -237,7 +237,6 @@ pub(crate) enum PureOp {
     Gte,
     /// Any nonzero value to one.
     Truthy,
-    // Gates below read zero or one; bind puts `Truthy` in front of anything else.
     Not,
     And2,
     And3,
@@ -266,10 +265,17 @@ pub(crate) enum PureOp {
     LevelToCount,
     CountToLevel,
     Identity,
+    /// Produce a private row index and a Boolean match bit for a choice.
+    Scan,
+    /// Copy the value of a scan's winning row.
+    Pick,
+    /// Knots with state, effects or a bind-time plan.
+    Steps,
 }
 
-impl PureOp {
-    /// Number of input values, including constants from the knot's parameters.
+impl RunKind {
+    /// Source slots per [`Operation::Pure`], including parameter constants.
+    /// Scans, picks and steps use their own tables instead of this stride.
     pub(crate) fn width(self) -> usize {
         match self {
             Self::And4 | Self::Or4 => 4,
@@ -291,13 +297,14 @@ impl PureOp {
     }
 }
 
-/// Bind-time classification for scheduling. Pure operations can run in a
-/// group or be deferred inside a choice. A step always runs during loom.
+/// Only [`Self::Pure`] can be deferred when a choice bypasses an intermediate.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Operation {
-    /// Parameters fill the input slots after the first one when present.
-    Pure(PureOp, [Option<Signal>; 2]),
+    /// Parameter constants occupy source slots after the first input.
+    Pure(RunKind, [Option<Signal>; 2]),
     Step(KindTag),
+    /// Sample its input after the last loom run, without waiting for deferred ports.
+    SignalOut,
 }
 
 impl Operation {
@@ -310,54 +317,56 @@ impl Operation {
             KnotKind::Constant { .. } | KnotKind::SignalIn { .. } | KnotKind::OnStart => {
                 return None;
             }
-            KnotKind::Not => pure(PureOp::Not),
+            KnotKind::Not => pure(RunKind::Not),
             // Validation restricts both gates to 1..=4.
-            KnotKind::And { arity: 1 } | KnotKind::Or { arity: 1 } => pure(PureOp::Truthy),
-            KnotKind::And { arity: 2 } => pure(PureOp::And2),
-            KnotKind::And { arity: 3 } => pure(PureOp::And3),
-            KnotKind::And { .. } => pure(PureOp::And4),
-            KnotKind::Or { arity: 2 } => pure(PureOp::Or2),
-            KnotKind::Or { arity: 3 } => pure(PureOp::Or3),
-            KnotKind::Or { .. } => pure(PureOp::Or4),
-            KnotKind::Xor => pure(PureOp::Xor),
-            KnotKind::Select => pure(PureOp::Select),
+            KnotKind::And { arity: 1 } | KnotKind::Or { arity: 1 } => pure(RunKind::Truthy),
+            KnotKind::And { arity: 2 } => pure(RunKind::And2),
+            KnotKind::And { arity: 3 } => pure(RunKind::And3),
+            KnotKind::And { .. } => pure(RunKind::And4),
+            KnotKind::Or { arity: 2 } => pure(RunKind::Or2),
+            KnotKind::Or { arity: 3 } => pure(RunKind::Or3),
+            KnotKind::Or { .. } => pure(RunKind::Or4),
+            KnotKind::Xor => pure(RunKind::Xor),
+            KnotKind::Select => pure(RunKind::Select),
             KnotKind::Compare { op, rhs_const, .. } => {
                 let op = match op {
-                    CompareOp::Eq => PureOp::Eq,
-                    CompareOp::Ne => PureOp::Ne,
-                    CompareOp::Lt => PureOp::Lt,
-                    CompareOp::Lte => PureOp::Lte,
-                    CompareOp::Gt => PureOp::Gt,
-                    CompareOp::Gte => PureOp::Gte,
+                    CompareOp::Eq => RunKind::Eq,
+                    CompareOp::Ne => RunKind::Ne,
+                    CompareOp::Lt => RunKind::Lt,
+                    CompareOp::Lte => RunKind::Lte,
+                    CompareOp::Gt => RunKind::Gt,
+                    CompareOp::Gte => RunKind::Gte,
                 };
                 Self::Pure(op, [*rhs_const, None])
             }
-            KnotKind::Clamp { min, max, .. } => Self::Pure(PureOp::Clamp, [Some(*min), Some(*max)]),
+            KnotKind::Clamp { min, max, .. } => {
+                Self::Pure(RunKind::Clamp, [Some(*min), Some(*max)])
+            }
             KnotKind::Calc { domain, op } => match (op, domain) {
-                (CalcOp::Add, Count) => pure(PureOp::AddCount),
-                (CalcOp::Add, _) => pure(PureOp::AddLevel),
-                (CalcOp::Sub, Count) => pure(PureOp::SubCount),
-                (CalcOp::Sub, _) => pure(PureOp::SubLevel),
-                (CalcOp::Mul, Count) => pure(PureOp::MulCount),
-                (CalcOp::Mul, _) => pure(PureOp::MulLevel),
-                (CalcOp::Div, Count) => pure(PureOp::DivCount),
-                (CalcOp::Div, _) => pure(PureOp::DivLevel),
+                (CalcOp::Add, Count) => pure(RunKind::AddCount),
+                (CalcOp::Add, _) => pure(RunKind::AddLevel),
+                (CalcOp::Sub, Count) => pure(RunKind::SubCount),
+                (CalcOp::Sub, _) => pure(RunKind::SubLevel),
+                (CalcOp::Mul, Count) => pure(RunKind::MulCount),
+                (CalcOp::Mul, _) => pure(RunKind::MulLevel),
+                (CalcOp::Div, Count) => pure(RunKind::DivCount),
+                (CalcOp::Div, _) => pure(RunKind::DivLevel),
             },
-            KnotKind::Abs { domain: Count } => pure(PureOp::AbsCount),
-            KnotKind::Abs { .. } => pure(PureOp::AbsLevel),
-            KnotKind::Neg { domain: Count } => pure(PureOp::NegCount),
-            KnotKind::Neg { .. } => pure(PureOp::NegLevel),
-            KnotKind::Sqrt { domain: Count } => pure(PureOp::SqrtCount),
-            KnotKind::Sqrt { .. } => pure(PureOp::SqrtLevel),
+            KnotKind::Abs { domain: Count } => pure(RunKind::AbsCount),
+            KnotKind::Abs { .. } => pure(RunKind::AbsLevel),
+            KnotKind::Neg { domain: Count } => pure(RunKind::NegCount),
+            KnotKind::Neg { .. } => pure(RunKind::NegLevel),
+            KnotKind::Sqrt { domain: Count } => pure(RunKind::SqrtCount),
+            KnotKind::Sqrt { .. } => pure(RunKind::SqrtLevel),
             KnotKind::Convert { from, to } => match (from, to) {
-                (Bool, Count) => pure(PureOp::BoolToCount),
-                (Level | Count, Bool) => pure(PureOp::Truthy),
-                (Level, Count) => pure(PureOp::LevelToCount),
-                (Count, Level) => pure(PureOp::CountToLevel),
+                (Bool, Count) => pure(RunKind::BoolToCount),
+                (Level | Count, Bool) => pure(RunKind::Truthy),
+                (Level, Count) => pure(RunKind::LevelToCount),
+                (Count, Level) => pure(RunKind::CountToLevel),
                 // Bool to Level and same-domain conversions preserve the bits.
-                _ => pure(PureOp::Identity),
+                _ => pure(RunKind::Identity),
             },
-            KnotKind::Delay { ticks: 0 } => pure(PureOp::Identity),
+            KnotKind::Delay { ticks: 0 } => pure(RunKind::Identity),
             KnotKind::RisingFromZero => Self::Step(KindTag::RisingFromZero),
             KnotKind::FallingToZero => Self::Step(KindTag::FallingToZero),
             KnotKind::Change => Self::Step(KindTag::Change),
@@ -424,18 +433,18 @@ impl Operation {
                     max_wired: wired(1),
                 }),
             },
-            KnotKind::SignalOut { .. } => Self::Step(KindTag::SignalOut),
+            KnotKind::SignalOut { .. } => Self::SignalOut,
             KnotKind::EmitCommand { .. } => Self::Step(KindTag::EmitCommand {
                 enable_wired: wired(1),
             }),
         })
     }
 
-    /// Whether the operation depends on canonical Bool bits. A delay can
-    /// restore a noncanonical truthy word, so bind normalizes these inputs
-    /// without changing the value a host reads from the delay itself.
+    /// Bitwise gates and the `Select` condition need a zero or one. Bind can
+    /// insert `Truthy` here for a restored delay without changing the source
+    /// port or the data values passed through `Select`.
     pub(crate) fn reads_bit(self, input: PortSlot) -> bool {
-        use PureOp::{And2, And3, And4, Not, Or2, Or3, Or4, Select, Xor};
+        use RunKind::{And2, And3, And4, Not, Or2, Or3, Or4, Select, Xor};
         match self {
             Self::Pure(Not | And2 | And3 | And4 | Or2 | Or3 | Or4 | Xor, _) => true,
             Self::Pure(Select, _) => input == PortSlot::new(0),
@@ -487,12 +496,12 @@ pub(crate) enum KindTag {
         #[cfg(feature = "signal-i32")]
         plan: I32MapPlan,
     },
-    /// Precomputed at bind so loom does not re-derive spans/scales each tick.
+    /// Float quantization uses precomputed scales; integer bins use exact ratios.
     Digitize {
         #[cfg(feature = "signal-f32")]
         domain: SignalDomain,
         #[cfg(feature = "signal-f32")]
-        /// True when steps≤1 or zero in-span → always `out_min`.
+        /// A single bin or a sub-epsilon input span always yields `out_min`.
         degenerate: bool,
         #[cfg(feature = "signal-f32")]
         in_min: Signal,
@@ -517,7 +526,6 @@ pub(crate) enum KindTag {
     },
     RandomLevel {
         require_gate: bool,
-        /// Bind-time: min/max ports wired (unconnected → ZERO / ONE).
         min_wired: bool,
         max_wired: bool,
     },
@@ -528,7 +536,6 @@ pub(crate) enum KindTag {
     },
     FallingToZero,
     Change,
-    SignalOut,
     /// An unwired enable means always enabled, even though its port holds zero.
     EmitCommand {
         enable_wired: bool,
@@ -540,7 +547,7 @@ impl KindTag {
     pub(crate) fn outputs(self) -> usize {
         match self {
             KindTag::Threshold { .. } => 3,
-            KindTag::SignalOut | KindTag::EmitCommand { .. } => 0,
+            KindTag::EmitCommand { .. } => 0,
             _ => 1,
         }
     }
@@ -631,7 +638,7 @@ impl KindTag {
 
 #[cfg(test)]
 mod tests {
-    use super::{Operation, PureOp};
+    use super::{Operation, RunKind};
     use crate::foundation::{KnotKind, SignalDomain};
 
     #[test]
@@ -641,7 +648,7 @@ mod tests {
                 &KnotKind::convert(SignalDomain::Level, SignalDomain::Level),
                 |_| false
             ),
-            Some(Operation::Pure(PureOp::Identity, _))
+            Some(Operation::Pure(RunKind::Identity, _))
         ));
     }
 }

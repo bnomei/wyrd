@@ -1,55 +1,54 @@
-//! Recognize ordered choices at bind time and compile their conditions into masks.
+//! Recognize ordered choices at bind time and collect the facts each row requires.
 //!
-//! [`Composer::last`](crate::Composer::last) builds ordinary gates and Selects.
-//! A scan numbers rows in reverse source order so its first set bit selects
-//! the last matching row. Row zero means fallback, independent of its value.
-//! Only pure intermediates used exclusively by a scan can be deferred until
-//! port inspection or a checkpoint. State and effects always settle in loom.
+//! [`Composer::last`](crate::Composer::last) builds ordinary gates and `Select` knots.
+//! A scan reverses source order so the lowest surviving bit selects the last
+//! matching row. Picks share a scan when their conditions agree in order, even
+//! if their values and fallbacks differ. The schedule builds masks once it
+//! knows the facts' value slots.
 
 use alloc::vec::Vec;
 
-use crate::runtime_impl::kind_tag::{Operation, PureOp};
+use crate::runtime_impl::kind_tag::{Operation, RunKind};
 use crate::runtime_impl::schedule::Item;
 
 /// Shorter choices settle faster as plain Selects.
 const MIN_ROWS: usize = 3;
 /// Bounds bind work and table size when choices share or nest their rows.
 const MAX_ROWS: usize = 512;
-/// Rows that loom tests at a time.
-pub(crate) const WORD_BITS: usize = usize::BITS as usize;
+/// Rows per mask word, independent of the host's pointer width.
+pub(crate) const WORD_BITS: usize = u32::BITS as usize;
 
-/// Conditions of one or more choices, from the highest priority down.
+/// Shared row tests in priority order, excluding the unconditional fallback.
 pub(crate) struct Scan {
     pub(crate) conditions: Vec<u32>,
-    /// Bool values that the conditions combine.
+    /// Distinct Boolean inputs the scheduler must settle before the scan.
     pub(crate) facts: Vec<u32>,
-    /// One mask per fact per [`WORD_BITS`] rows. A cleared bit means that
-    /// row requires the fact, so a false fact eliminates it from the scan.
-    pub(crate) masks: Vec<usize>,
-    /// Value that carries the matching row to the picks.
+    /// Each `(fact, row)` where a false fact eliminates the row from the scan.
+    pub(crate) needs: Vec<(u32, u32)>,
+    /// Private value reference for the winning row index, not the index itself.
     pub(crate) row: u32,
-    /// Ors that ask whether any condition holds.
+    /// `Or` outputs that can share the scan's match bit.
     pub(crate) matched: Vec<u32>,
 }
 
-/// How an operation reaches its value.
+/// How the schedule obtains an operation's result after choice lowering.
 #[derive(Clone)]
 pub(crate) enum Role {
-    /// A scan replaces it. Only its port shows the value, settled on request.
+    /// Replay the original pure operation only when reconstructing ports.
     Hidden,
     Settle,
-    /// Take the value of the row that `scan` found. The fallback comes first.
+    /// Take the value of the row that `scan` found. The fallback comes last.
     Pick {
         scan: usize,
         values: Vec<u32>,
     },
-    /// Whether `scan` found any row.
+    /// Whether a conditional row won, regardless of its value.
     Matched {
         scan: usize,
     },
 }
 
-/// What loom settles for each operation, and the scans it runs first.
+/// One role per topological item and the scans its picks and match bits share.
 pub(crate) struct Lowering {
     pub(crate) roles: Vec<Role>,
     pub(crate) scans: Vec<Scan>,
@@ -62,14 +61,16 @@ impl Lowering {
             roles: alloc::vec![Role::Settle; items.len()],
             scans: Vec::new(),
         };
-        let is_select = |item: &&Item| matches!(item.operation, Operation::Pure(PureOp::Select, _));
+        let is_select =
+            |item: &&Item| matches!(item.operation, Operation::Pure(RunKind::Select, _));
         if items.iter().filter(is_select).count() < MIN_ROWS {
             return lowering;
         }
         let graph = Graph::new(items, refs);
-        // Walk back from effects, state and values without a reader, which the
-        // host may take as results. The first walk finds the choices. The
-        // second also takes match bits from them, so fewer gates stay in use.
+        // Walk back from steps, effects and results with no readers, which
+        // the host may inspect. An `Or` can appear before its pick in this
+        // walk, so find all picks first, then recompute dependencies using
+        // the scans' match bits.
         for find_matches in [false, true] {
             let mut used: Vec<bool> = graph.readers.iter().map(|&count| count == 0).collect();
             for (index, item) in items.iter().enumerate().rev() {
@@ -112,7 +113,7 @@ impl Lowering {
             let row = (graph.producers.len() + scan) as u32;
             self.scans.push(graph.scan(conditions, row));
         }
-        let values = core::iter::once(fallback).chain(rows.iter().map(|row| row.1));
+        let values = rows.iter().map(|row| row.1).chain([fallback]);
         Some(Role::Pick {
             scan,
             values: values.collect(),
@@ -160,17 +161,17 @@ impl<'a> Graph<'a> {
         (index != u32::MAX).then_some(index as usize)
     }
 
-    fn pure(&self, value: u32) -> Option<(PureOp, &'a [u32])> {
+    fn pure(&self, value: u32) -> Option<(RunKind, &'a [u32])> {
         let item = &self.items[self.producer(value)?];
         match item.operation {
             Operation::Pure(op, _) => Some((op, item.inputs())),
-            Operation::Step(_) => None,
+            Operation::Step(_) | Operation::SignalOut => None,
         }
     }
 
     fn select(&self, value: u32) -> Option<[u32; 3]> {
         match self.pure(value)? {
-            (PureOp::Select, &[on, a, b]) => Some([on, a, b]),
+            (RunKind::Select, &[on, a, b]) => Some([on, a, b]),
             _ => None,
         }
     }
@@ -182,10 +183,9 @@ impl<'a> Graph<'a> {
             .filter(|_| self.producer(value).map(|item| self.readers[item]) == Some(1))
     }
 
-    /// Inputs of an Or, or `None` for any other value.
     fn any(&self, value: u32) -> Option<&'a [u32]> {
         match self.pure(value)? {
-            (PureOp::Or2 | PureOp::Or3 | PureOp::Or4, inputs) => Some(inputs),
+            (RunKind::Or2 | RunKind::Or3 | RunKind::Or4, inputs) => Some(inputs),
             _ => None,
         }
     }
@@ -240,7 +240,7 @@ impl<'a> Graph<'a> {
         true
     }
 
-    /// Whether `value` is an Or over exactly these conditions, lowest first.
+    /// Visit the last `Or` input first to compare against scan priority order.
     fn is_any(&self, value: u32, conditions: &[u32]) -> bool {
         let mut pending = alloc::vec![value];
         let mut left = conditions;
@@ -260,40 +260,36 @@ impl<'a> Graph<'a> {
     /// disjunctions, contribute one already-settled Boolean each.
     fn scan(&self, conditions: Vec<u32>, row: u32) -> Scan {
         let mut facts: Vec<u32> = Vec::new();
-        let mut needs: Vec<(usize, usize)> = Vec::new();
-        // Last condition that reached each value, and its index as a fact.
-        let mut seen = alloc::vec![(u32::MAX, u32::MAX); self.producers.len()];
+        let mut needs: Vec<(u32, u32)> = Vec::new();
+        // Visit a shared conjunction once per row, but list each fact only
+        // once per scan. Its requirements still span every row that uses it.
+        let mut seen = alloc::vec![(u32::MAX, false); self.producers.len()];
         let mut pending = Vec::new();
         for (index, &condition) in conditions.iter().enumerate() {
             pending.push(condition);
             while let Some(value) = pending.pop() {
                 let (condition, fact) = &mut seen[value as usize];
-                if core::mem::replace(condition, index as u32) == index as u32 {
+                let index = index as u32;
+                if core::mem::replace(condition, index) == index {
                     continue;
                 }
                 match self.pure(value) {
-                    Some((PureOp::And2 | PureOp::And3 | PureOp::And4, inputs)) => {
+                    Some((RunKind::And2 | RunKind::And3 | RunKind::And4, inputs)) => {
                         pending.extend_from_slice(inputs);
                     }
                     _ => {
-                        if *fact == u32::MAX {
-                            *fact = facts.len() as u32;
+                        if !core::mem::replace(fact, true) {
                             facts.push(value);
                         }
-                        needs.push((index, *fact as usize));
+                        needs.push((value, index));
                     }
                 }
             }
         }
-        let words = conditions.len().div_ceil(WORD_BITS);
-        let mut masks = alloc::vec![usize::MAX; words * facts.len()];
-        for (index, fact) in needs {
-            masks[index / WORD_BITS * facts.len() + fact] &= !(1 << (index % WORD_BITS));
-        }
         Scan {
             conditions,
             facts,
-            masks,
+            needs,
             row,
             matched: Vec::new(),
         }

@@ -1,13 +1,13 @@
-//! Author graph definitions and the validated immutable [`Weave`].
+//! [`WeaveDef`] stores knots and named threads for editing and serialization.
 //!
-//! [`WeaveDef`] is the editable/serializable form. [`Weave`] is produced only
-//! after structural validation (unique ids, port directions, no fan-in, DAG).
-//! Runtime bind consumes a `Weave`; it is not executable by itself.
+//! The immutable [`Weave`] retains those names alongside resolved edges so
+//! budget checks and compilation need not look up thread endpoints again.
+//! Only the definition is serialized. Decoding resolves the names anew.
 
 use std::string::String;
 use std::vec::Vec;
 
-use crate::foundation::{KnotKind, NumericPath};
+use crate::foundation::{KnotId, KnotKind, NumericPath, PortSlot};
 
 use crate::ValidationError;
 
@@ -59,28 +59,42 @@ pub struct ThreadDef {
     pub to: PortRefDef,
 }
 
-/// Editable and serializable graph definition. Convert it to [`Weave`] before execution.
+/// Editable graph definition. [`Weave::try_from`] validates the graph and
+/// resolves its named threads without changing knot or thread order.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct WeaveDef {
     /// Author weave id (also mixed into `Random` PRNG seed at bind).
     pub id: String,
-    /// Declared numeric path; must match the compiled feature at validate.
+    /// Declared numeric path; must match the compiled feature during validation.
     pub numeric: NumericPath,
     /// Knot definitions in author insertion order.
     pub knots: Vec<KnotDef>,
-    /// Directed connections between catalog ports.
+    /// Directed connections between catalog ports in author order.
     pub threads: Vec<ThreadDef>,
 }
 
-/// Immutable, structurally validated graph ready for runtime bind.
+/// Endpoints of one thread by dense knot index and catalog slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Edge {
+    pub(crate) from: KnotId,
+    pub(crate) from_slot: PortSlot,
+    pub(crate) to: KnotId,
+    pub(crate) to_slot: PortSlot,
+}
+
+/// Immutable, structurally validated graph. [`crate::CompiledWeave::compile`]
+/// and [`crate::Runtime::bind`] check the host's resource budget before execution.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Weave {
     id: String,
     numeric: NumericPath,
     knots: Vec<KnotDef>,
     threads: Vec<ThreadDef>,
+    /// `edges[i]` resolves `threads[i]`. Domain diagnostics use this pairing,
+    /// and the runtime fingerprint depends on the original thread order.
+    edges: Vec<Edge>,
 }
 
 impl Weave {
@@ -91,10 +105,10 @@ impl Weave {
 
     /// Compose a generated graph through a scoped typed [`crate::Composer`].
     ///
-    /// Common helpers use [`crate::BoolWire`], [`crate::LevelWire`], and
-    /// [`crate::CountWire`] so fixed-domain mistakes cannot be expressed. The
-    /// closure may use `knot`/`input`/`output`/`thread` for any catalog entry;
-    /// all lowering and final validation remains owned by `WeaveBuilder`.
+    /// Typed helpers distinguish [`crate::BoolWire`], [`crate::LevelWire`] and
+    /// [`crate::CountWire`] at compile time. Raw catalog operations use the
+    /// same builder. Once the closure succeeds, [`crate::WeaveBuilder::build`]
+    /// validates the complete graph.
     pub fn compose(
         id: impl Into<String>,
         compose: impl FnOnce(&mut crate::Composer) -> Result<(), crate::BuildError>,
@@ -119,12 +133,27 @@ impl Weave {
         &self.knots
     }
 
-    /// Directed threads in author order.
+    /// Named threads in author order. Reordering threads can change which
+    /// of two newly ready knots runs first.
     pub fn threads(&self) -> &[ThreadDef] {
         &self.threads
     }
 
-    /// Clone into the serializable definition form.
+    pub(crate) fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    pub(crate) fn into_parts(self) -> (WeaveDef, Vec<Edge>) {
+        let def = WeaveDef {
+            id: self.id,
+            numeric: self.numeric,
+            knots: self.knots,
+            threads: self.threads,
+        };
+        (def, self.edges)
+    }
+
+    /// Clone the editable definition without the derived edges.
     pub fn to_def(&self) -> WeaveDef {
         WeaveDef {
             id: self.id.clone(),
@@ -154,12 +183,13 @@ impl Weave {
         }
     }
 
-    pub(crate) fn from_validated(def: WeaveDef) -> Self {
+    pub(crate) fn from_validated(def: WeaveDef, edges: Vec<Edge>) -> Self {
         Self {
             id: def.id,
             numeric: def.numeric,
             knots: def.knots,
             threads: def.threads,
+            edges,
         }
     }
 }
@@ -168,18 +198,13 @@ impl TryFrom<WeaveDef> for Weave {
     type Error = ValidationError;
 
     fn try_from(def: WeaveDef) -> Result<Self, Self::Error> {
-        crate::authoring::validate::validate_def(&def)?;
-        Ok(Self::from_validated(def))
+        let edges = crate::authoring::validate::validate_def(&def)?;
+        Ok(Self::from_validated(def, edges))
     }
 }
 
 impl From<Weave> for WeaveDef {
     fn from(weave: Weave) -> Self {
-        Self {
-            id: weave.id,
-            numeric: weave.numeric,
-            knots: weave.knots,
-            threads: weave.threads,
-        }
+        weave.into_parts().0
     }
 }

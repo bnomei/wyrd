@@ -209,6 +209,37 @@ fn compiled_checkpoint_equivalence_and_rejection_atomicity() {
         );
         assert_eq!(outbox_values(&instance), outbox_before, "{field}");
     }
+    for field in [
+        "sense_values",
+        "prev_in",
+        "prev_dec",
+        "counter",
+        "flag",
+        "timer_left",
+        "on_start_done",
+        "delay_buf",
+        "delay_head",
+    ] {
+        let mut bad = wire.clone();
+        let entries = bad[field].as_array_mut().unwrap();
+        entries.pop();
+        let found = entries.len();
+        let state = runtime_state_from_json(&bad.to_string()).unwrap();
+        assert_eq!(
+            instance.restore(&state),
+            Err(RestoreError::ShapeMismatch {
+                field,
+                expected: found + 1,
+                found,
+            })
+        );
+        // Saving a damaged checkpoint again must not hide the damage.
+        let again = runtime_state_to_json(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&again).unwrap(),
+            bad
+        );
+    }
     let state = runtime_state_from_json(&before).unwrap();
     instance.restore(&state).unwrap();
     assert_eq!(outbox_values(&instance), (vec![], vec![], 0));

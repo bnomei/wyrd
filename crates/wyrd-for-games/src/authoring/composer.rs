@@ -2,7 +2,8 @@
 //!
 //! [`Weave::compose`](crate::Weave::compose) scopes wires and shared Boolean
 //! groups to one builder. Reductions and ordered choices emit ordinary catalog
-//! knots, so validation and binding see the full cost of the expanded graph.
+//! knots. Budget checks count the expanded graph, including fan-out from
+//! shared groups.
 
 use alloc::format;
 use core::marker::PhantomData;
@@ -128,7 +129,8 @@ enum Reduction {
 
 struct BoolGroup {
     op: Reduction,
-    inputs: Vec<OutputPort>,
+    /// Gate inputs in order, padded with `None` after the last port.
+    inputs: [Option<OutputPort>; 4],
     out: BoolWire,
 }
 
@@ -181,7 +183,7 @@ impl Composer {
         Ok(())
     }
 
-    /// Include a reusable pattern through the authoritative builder expansion.
+    /// Expand a pattern with [`WeaveBuilder::include`] for wiring via [`Self::thread`].
     pub fn include(
         &mut self,
         instance_id: impl Into<std::string::String>,
@@ -291,16 +293,24 @@ impl Composer {
     /// passes through without creating a knot named `id`.
     ///
     /// Wider lists group adjacent pairs, then up to four results at a time.
-    /// The composer can reuse a group with the same operation and ordered
-    /// inputs. Separate named roots keep their own ids.
+    /// A subgroup can reuse an earlier gate with the same reduction and
+    /// ordered input ports. Each named root still gets its own knot.
     pub fn all(&mut self, id: &str, inputs: &[&BoolWire]) -> Result<BoolWire, BuildError> {
-        self.reduce(id, Reduction::All, inputs.iter().copied())
+        self.reduce(
+            id,
+            Reduction::All,
+            inputs.iter().copied().cloned().collect(),
+        )
     }
 
     /// Require at least one true input. An empty list yields false; a lone
     /// wire passes through. Wider lists share groups as in [`Self::all`].
     pub fn any(&mut self, id: &str, inputs: &[&BoolWire]) -> Result<BoolWire, BuildError> {
-        self.reduce(id, Reduction::Any, inputs.iter().copied())
+        self.reduce(
+            id,
+            Reduction::Any,
+            inputs.iter().copied().cloned().collect(),
+        )
     }
 
     /// Boolean exclusive-or.
@@ -608,6 +618,10 @@ impl Composer {
     /// when [`Self::all`] of its terms hold, so an empty term list always
     /// matches. Priority and label rules follow [`Self::last`]. The graph
     /// retains neither the table nor the callback. Rebuild to change the rows.
+    ///
+    /// Each label names a count under `id/value/` and a select under `id/row/`.
+    /// A single term supplies its wire directly; other rows also create a
+    /// condition knot under `id/condition/`.
     pub fn last_from<'a, F>(
         &mut self,
         id: &str,
@@ -620,12 +634,23 @@ impl Composer {
         let conditions = prefixed(id, "condition");
         let values = prefixed(id, "value");
         for &(label, terms, count) in rows {
-            let name = prefixed(&conditions, label);
-            let condition = self.reduce(&name, Reduction::All, terms.iter().map(&fact))?;
-            let value = self.count_constant(prefixed(&values, label), count)?;
-            layer.push((label, Some(condition), value));
+            let terms = terms.iter().map(&fact).cloned().collect();
+            layer.push(self.count_row(&conditions, &values, label, terms, count)?);
         }
         self.last_layer(id, layer)
+    }
+
+    fn count_row<'a>(
+        &mut self,
+        conditions: &str,
+        values: &str,
+        label: &'a str,
+        terms: Vec<BoolWire>,
+        count: i32,
+    ) -> Result<(&'a str, Option<BoolWire>, CountWire), BuildError> {
+        let condition = self.reduce(&prefixed(conditions, label), Reduction::All, terms)?;
+        let value = self.count_constant(prefixed(values, label), count)?;
+        Ok((label, Some(condition), value))
     }
 
     fn last_layer<D: WireDomain>(
@@ -641,8 +666,8 @@ impl Composer {
             let root = layer.len() <= 4;
             let mut next = Vec::with_capacity(layer.len().div_ceil(4));
             for (index, group) in layer.chunks(4).enumerate() {
-                // A group's first value is provisional: the parent selects it
-                // only when at least one condition in the group was true.
+                // The first group carries the fallback. Other groups can start
+                // with a provisional value: their match bit guards the override.
                 let mut out = group[0].2.clone();
                 for (label, condition, value) in &group[1..] {
                     let bit = condition
@@ -685,13 +710,12 @@ impl Composer {
         self.thread(trigger.port(), &input)
     }
 
-    fn reduce<'a>(
+    fn reduce(
         &mut self,
         id: &str,
         op: Reduction,
-        inputs: impl Iterator<Item = &'a BoolWire>,
+        mut layer: Vec<BoolWire>,
     ) -> Result<BoolWire, BuildError> {
-        let mut layer: Vec<_> = inputs.cloned().collect();
         let mut width = 2;
         let mut depth = 0;
         while layer.len() > width {
@@ -719,10 +743,15 @@ impl Composer {
             _ => {}
         }
 
-        // Ports include builder ownership and output name. A named root may
-        // supply a later subgroup, but never replaces another named root.
+        // Port equality includes the builder, knot index and catalog slot.
+        // A named root can supply a subgroup but never replaces another root.
         let cached = self.groups.iter().position(|group| {
-            group.op == op && group.inputs.iter().eq(inputs.iter().map(Wire::port))
+            group.op == op
+                && group
+                    .inputs
+                    .iter()
+                    .flatten()
+                    .eq(inputs.iter().map(Wire::port))
         });
         let name = match subgroup {
             Some((depth, index)) => {
@@ -748,7 +777,7 @@ impl Composer {
         if cached.is_none() {
             self.groups.push(BoolGroup {
                 op,
-                inputs: inputs.iter().map(|wire| wire.port.clone()).collect(),
+                inputs: core::array::from_fn(|i| inputs.get(i).map(|wire| wire.port.clone())),
                 out: out.clone(),
             });
         }

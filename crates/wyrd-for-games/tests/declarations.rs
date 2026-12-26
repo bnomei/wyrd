@@ -1,7 +1,7 @@
-//! Exercise named declarations as a host: reuse a binding for independent
-//! same-tick decisions, then check persistent state across frames and restore.
+//! Exercise named declarations across independent decisions, partial samples,
+//! runtime replacement and checkpoint restore.
 
-use wyrd::{from_level, pattern, weave, BindOpts, HostTime, TimerMode};
+use wyrd::{from_level, pattern, weave, BindOpts, HandleError, HostTime, TimerMode};
 
 pattern! {
     pub mod range {
@@ -160,16 +160,16 @@ weave! {
         id: "freight";
         senses {
             loaded, damaged: Bool;
-            heat: Level;
+            limit, heat: Level;
             day, due: Count;
         }
         knots {
             out = last {
-                !damaged => heat;
+                !damaged && heat < 1.0 => heat;
             } else 0.5;
             choice = last from FREIGHT {
                 Fact::Ready   => loaded && day <= due;
-                Fact::Cold    => heat < 0.25;
+                Fact::Cold    => heat < limit;
                 Fact::Fragile => damaged;
             } else -1;
         }
@@ -183,13 +183,14 @@ weave! {
 #[test]
 fn mapped_tables_compare_typed_facts_and_preserve_signed_values() {
     let mut table = freight::bind().unwrap();
-    for (day, heat, damaged, expected) in [
-        (5, 0.125, true, -5),
-        (5, 0.25, true, 15),
-        (4, 0.125, false, 38),
-        (6, 0.125, false, -1),
+    for (day, heat, damaged, bid, fallback) in [
+        (5, 0.125, true, -5, 0.5),
+        (5, 0.25, true, 15, 0.5),
+        (4, 0.125, false, 38, 0.125),
+        (6, 0.125, false, -1, 0.125),
+        (5, 0.875, false, 15, 0.875),
+        (5, 1.0, false, 15, 0.5),
     ] {
-        let heat = from_level(heat);
         let out = table
             .eval(
                 HostTime { tick: 1 },
@@ -198,12 +199,12 @@ fn mapped_tables_compare_typed_facts_and_preserve_signed_values() {
                     damaged,
                     day,
                     due: 5,
-                    heat,
+                    limit: from_level(0.25),
+                    heat: from_level(heat),
                 },
             )
             .unwrap();
-        let fallback = if damaged { from_level(0.5) } else { heat };
-        assert_eq!((out.bid, out.fallback), (expected, fallback));
+        assert_eq!((out.bid, out.fallback), (bid, from_level(fallback)));
     }
 }
 
@@ -256,4 +257,112 @@ fn explicit_settles_own_timer_and_command_history() {
         assert_eq!(resumed.signals().unwrap().open, expected);
         assert!(resumed.runtime().outbox().emits().is_empty());
     }
+}
+
+#[test]
+fn a_replaced_runtime_rejects_the_binding_and_keeps_its_own_senses() {
+    let mut lock = lock::bind().unwrap();
+    assert!(!lock.signals().unwrap().open, "readable before any settle");
+    let request = lock::Senses {
+        requested: true,
+        blocked: false,
+    };
+    lock.sample(HostTime { tick: 1 }, &request).unwrap();
+    lock.loom();
+    let checkpoint = lock.runtime().snapshot();
+
+    // The replacement has the same graph, but its handles have another owner.
+    let graph = lock::weave().unwrap();
+    *lock.runtime_mut() = wyrd::Runtime::bind(graph, BindOpts::default()).unwrap();
+    lock.loom();
+    lock.runtime_mut().restore(&checkpoint).unwrap();
+    lock.runtime_mut().loom();
+    let idle = lock::Senses {
+        requested: false,
+        blocked: false,
+    };
+    assert_eq!(
+        lock.sample(HostTime { tick: 9 }, &idle),
+        Err(HandleError::ForeignRuntime { handle: "sense" })
+    );
+    assert_eq!(
+        lock.signals(),
+        Err(HandleError::ForeignRuntime { handle: "knot" })
+    );
+    let report = lock.runtime().inspect_state();
+    assert_eq!(
+        report.tick, 9,
+        "the frame starts before the senses are checked"
+    );
+    let requested = wyrd::RuntimeStateEntry::Sense {
+        knot: "requested".into(),
+        value: wyrd::ONE,
+    };
+    assert!(report.entries.contains(&requested));
+}
+
+#[test]
+fn typed_sense_blocks_require_consecutive_inputs_of_the_declared_domain() {
+    use wyrd::{__private::SenseBlock, Bool, Count, RecipeResolveError};
+
+    let table = freight::bind().unwrap();
+    let rt = table.runtime();
+    for names in [
+        ["damaged", "loaded"],
+        ["loaded", "loaded"],
+        ["damaged", "heat"],
+    ] {
+        assert!(matches!(
+            SenseBlock::<Bool, 2>::resolve(rt, names),
+            Err(RecipeResolveError::Invalid { .. })
+        ));
+    }
+    assert!(SenseBlock::<Count, 1>::resolve(rt, ["loaded"]).is_err());
+    let days = SenseBlock::<Count, 2>::resolve(rt, ["day", "due"]).unwrap();
+    let mut other = wyrd::Runtime::bind(freight::weave().unwrap(), BindOpts::default()).unwrap();
+    assert_eq!(
+        days.write(&mut other.port_writer(), [3, 7]),
+        Err(HandleError::ForeignRuntime { handle: "sense" })
+    );
+}
+
+#[cfg(feature = "signal-f32")]
+#[test]
+fn a_rejected_level_keeps_earlier_writes_and_does_not_settle() {
+    let mut table = freight::bind().unwrap();
+    let mut senses = freight::Senses {
+        loaded: true,
+        damaged: false,
+        limit: 0.25,
+        heat: 0.125,
+        day: 4,
+        due: 5,
+    };
+    let time = HostTime { tick: 1 };
+    let settled = table.eval(time, &senses).unwrap();
+    senses.limit = 0.375;
+    (senses.damaged, senses.heat, senses.day) = (true, f32::NAN, 8);
+    let error = table.eval(time, &senses).unwrap_err();
+    assert_eq!(
+        error,
+        HandleError::DomainValue {
+            sense: table.runtime().sense_id("heat").unwrap(),
+            domain: wyrd::SignalDomain::Level,
+        }
+    );
+    let entries = table.runtime().inspect_state().entries;
+    for (knot, value) in [
+        ("damaged", 1.0),
+        ("limit", 0.375),
+        ("heat", 0.125),
+        ("day", 4.0),
+    ] {
+        let knot = String::from(knot);
+        assert!(entries.contains(&wyrd::RuntimeStateEntry::Sense { knot, value }));
+    }
+    assert!(table.runtime().outbox().signals().is_empty());
+    (senses.damaged, senses.heat, senses.day) = (false, 0.125, 4);
+    assert_eq!(table.eval(time, &senses).unwrap(), settled);
+    let checkpoint = table.runtime().snapshot();
+    table.runtime().inspect_checkpoint(&checkpoint).unwrap();
 }

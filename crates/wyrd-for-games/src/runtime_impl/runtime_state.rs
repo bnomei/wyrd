@@ -5,9 +5,10 @@
 //! port values, held senses, time and the random stream. [`Runtime::restore`]
 //! clears the outbox so the host cannot apply saved effects twice.
 
+use crate::authoring::weave::Edge;
 use crate::foundation::Signal;
-use crate::foundation::{KnotId, NumericPath, PortSlot, Seed};
-use crate::runtime_impl::bind::{ResolvedKnot, Runtime};
+use crate::foundation::{NumericPath, Seed};
+use crate::runtime_impl::bind::{KnotState, ResolvedKnot, Runtime};
 use crate::runtime_impl::error::{BindRestoreError, RestoreError};
 use std::boxed::Box;
 use std::string::String;
@@ -82,7 +83,7 @@ pub fn runtime_state_from_json(text: &str) -> Result<RuntimeState, RuntimeStateJ
     serde_json::from_str(text).map_err(RuntimeStateJsonCodecError::Parse)
 }
 
-/// Current in-memory snapshot format version.
+/// Version of the checkpoint contract checked by [`Runtime::restore`].
 pub const RUNTIME_STATE_FORMAT_VERSION: u32 = 2;
 
 /// Opaque cloneable continuation state produced by [`Runtime::snapshot`].
@@ -102,29 +103,34 @@ pub struct RuntimeState {
 struct RuntimeStateData {
     sense_values: Vec<Signal>,
     port_vals: Vec<Signal>,
-    prev_in: Vec<Signal>,
-    prev_dec: Vec<Signal>,
-    counter: Vec<i32>,
-    flag: Vec<bool>,
-    timer_left: Vec<u16>,
-    on_start_done: Vec<bool>,
+    knots: Vec<KnotState>,
+    /// Original lengths in [`KnotState::ARRAYS`] order. Packing fields into
+    /// rows must not hide a truncated array from restore or reserialization.
+    knot_entries: [usize; KnotState::ARRAYS.len()],
     delay_buf: Vec<Signal>,
-    delay_head: Vec<u16>,
     tick: u64,
     phase: u8,
     rng: u64,
 }
 
+impl KnotState {
+    /// The save format stores each field as its own array.
+    const ARRAYS: [&'static str; 7] = [
+        "prev_in",
+        "prev_dec",
+        "counter",
+        "flag",
+        "timer_left",
+        "on_start_done",
+        "delay_head",
+    ];
+}
+
 /// Only the mutable state exposed by a named inspection report.
 struct ReportData<'a> {
     sense_values: &'a [Signal],
-    prev_in: &'a [Signal],
-    counter: &'a [i32],
-    flag: &'a [bool],
-    timer_left: &'a [u16],
-    on_start_done: &'a [bool],
+    knots: &'a [KnotState],
     delay_buf: &'a [Signal],
-    delay_head: &'a [u16],
     tick: u64,
 }
 
@@ -278,17 +284,25 @@ pub struct RuntimeStateReport {
     pub entries: Vec<RuntimeStateEntry>,
 }
 
+/// The wire format keeps separate arrays in authored knot order. Serialization
+/// borrows columns from packed rows; decoding owns the arrays until it combines them.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeStateWire<Words = Vec<u32>, Counts = Vec<i32>, Flags = Vec<bool>, Ticks = Vec<u16>> {
+struct RuntimeStateWire<
+    Words = Vec<u32>,
+    Inputs = Vec<u32>,
+    Counts = Vec<i32>,
+    Flags = Vec<bool>,
+    Ticks = Vec<u16>,
+> {
     version: u32,
     numeric_path: NumericPath,
     fingerprint: u64,
     sense_values: Words,
     port_vals: Words,
-    prev_in: Words,
-    prev_dec: Words,
+    prev_in: Inputs,
+    prev_dec: Inputs,
     counter: Counts,
     flag: Flags,
     timer_left: Ticks,
@@ -334,26 +348,39 @@ impl serde::Serialize for SignalWords<'_> {
     }
 }
 
+/// One field of every knot, written as an array.
+#[cfg(feature = "serde")]
+struct KnotArray<'a, T>(&'a [KnotState], fn(&KnotState) -> T);
+
+#[cfg(feature = "serde")]
+impl<T: serde::Serialize> serde::Serialize for KnotArray<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(self.1))
+    }
+}
+
 #[cfg(feature = "serde")]
 impl serde::Serialize for RuntimeState {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
+        let [prev_in, prev_dec, counter, flag, timer_left, on_start_done, delay_head] =
+            self.data.knot_entries.map(|len| &self.data.knots[..len]);
         RuntimeStateWire {
             version: self.version,
             numeric_path: self.numeric_path,
             fingerprint: self.fingerprint,
             sense_values: SignalWords(&self.data.sense_values),
             port_vals: SignalWords(&self.data.port_vals),
-            prev_in: SignalWords(&self.data.prev_in),
-            prev_dec: SignalWords(&self.data.prev_dec),
-            counter: &self.data.counter,
-            flag: &self.data.flag,
-            timer_left: &self.data.timer_left,
-            on_start_done: &self.data.on_start_done,
+            prev_in: KnotArray(prev_in, |knot| signal_to_wire(knot.prev_in)),
+            prev_dec: KnotArray(prev_dec, |knot| signal_to_wire(knot.prev_dec)),
+            counter: KnotArray(counter, |knot| knot.counter),
+            flag: KnotArray(flag, |knot| knot.flag),
+            timer_left: KnotArray(timer_left, |knot| knot.timer_left),
+            on_start_done: KnotArray(on_start_done, |knot| knot.on_start_done),
             delay_buf: SignalWords(&self.data.delay_buf),
-            delay_head: &self.data.delay_head,
+            delay_head: KnotArray(delay_head, |knot| knot.delay_head),
             tick: self.data.tick,
             phase: self.data.phase,
             rng: self.data.rng,
@@ -369,6 +396,39 @@ impl<'de> serde::Deserialize<'de> for RuntimeState {
         D: serde::Deserializer<'de>,
     {
         let wire: RuntimeStateWire = RuntimeStateWire::deserialize(deserializer)?;
+        let knot_entries = [
+            wire.prev_in.len(),
+            wire.prev_dec.len(),
+            wire.counter.len(),
+            wire.flag.len(),
+            wire.timer_left.len(),
+            wire.on_start_done.len(),
+            wire.delay_head.len(),
+        ];
+        let most = knot_entries.into_iter().fold(0, usize::max);
+        let mut knots = alloc::vec![KnotState::default(); most];
+        fn fill<T>(knots: &mut [KnotState], array: Vec<T>, set: impl Fn(&mut KnotState, T)) {
+            for (knot, value) in knots.iter_mut().zip(array) {
+                set(knot, value);
+            }
+        }
+        fill(&mut knots, wire.prev_in, |knot, value| {
+            knot.prev_in = signal_from_wire(value);
+        });
+        fill(&mut knots, wire.prev_dec, |knot, value| {
+            knot.prev_dec = signal_from_wire(value);
+        });
+        fill(&mut knots, wire.counter, |knot, value| knot.counter = value);
+        fill(&mut knots, wire.flag, |knot, value| knot.flag = value);
+        fill(&mut knots, wire.timer_left, |knot, value| {
+            knot.timer_left = value;
+        });
+        fill(&mut knots, wire.on_start_done, |knot, value| {
+            knot.on_start_done = value;
+        });
+        fill(&mut knots, wire.delay_head, |knot, value| {
+            knot.delay_head = value;
+        });
         Ok(Self {
             version: wire.version,
             numeric_path: wire.numeric_path,
@@ -380,14 +440,9 @@ impl<'de> serde::Deserialize<'de> for RuntimeState {
                     .map(signal_from_wire)
                     .collect(),
                 port_vals: wire.port_vals.into_iter().map(signal_from_wire).collect(),
-                prev_in: wire.prev_in.into_iter().map(signal_from_wire).collect(),
-                prev_dec: wire.prev_dec.into_iter().map(signal_from_wire).collect(),
-                counter: wire.counter,
-                flag: wire.flag,
-                timer_left: wire.timer_left,
-                on_start_done: wire.on_start_done,
+                knots,
+                knot_entries,
                 delay_buf: wire.delay_buf.into_iter().map(signal_from_wire).collect(),
-                delay_head: wire.delay_head,
                 tick: wire.tick,
                 phase: wire.phase,
                 rng: wire.rng,
@@ -434,7 +489,7 @@ impl Runtime {
                         crate::foundation::KnotKind::Flag { .. }
                     ) =>
                 {
-                    runtime.flag[index] = *value
+                    runtime.knots[index].flag = *value
                 }
                 RuntimePresetEntry::Counter { value, .. }
                     if matches!(
@@ -442,7 +497,7 @@ impl Runtime {
                         crate::foundation::KnotKind::Counter
                     ) =>
                 {
-                    runtime.counter[index] = *value
+                    runtime.knots[index].counter = *value
                 }
                 RuntimePresetEntry::Sense { value, .. } => match runtime.plan.knots[index].kind {
                     crate::foundation::KnotKind::SignalIn { domain }
@@ -488,13 +543,8 @@ impl Runtime {
             self.runtime_fingerprint(),
             ReportData {
                 sense_values: &self.sense_values,
-                prev_in: &self.prev_in,
-                counter: &self.counter,
-                flag: &self.flag,
-                timer_left: &self.timer_left,
-                on_start_done: &self.on_start_done,
+                knots: &self.knots,
                 delay_buf: &self.delay_buf,
-                delay_head: &self.delay_head,
                 tick: self.tick,
             },
         )
@@ -513,13 +563,8 @@ impl Runtime {
             state.fingerprint,
             ReportData {
                 sense_values: &data.sense_values,
-                prev_in: &data.prev_in,
-                counter: &data.counter,
-                flag: &data.flag,
-                timer_left: &data.timer_left,
-                on_start_done: &data.on_start_done,
+                knots: &data.knots,
                 delay_buf: &data.delay_buf,
-                delay_head: &data.delay_head,
                 tick: data.tick,
             },
         ))
@@ -590,14 +635,9 @@ impl Runtime {
             data: RuntimeStateData {
                 sense_values: self.sense_values.clone(),
                 port_vals,
-                prev_in: self.prev_in.clone(),
-                prev_dec: self.prev_dec.clone(),
-                counter: self.counter.clone(),
-                flag: self.flag.clone(),
-                timer_left: self.timer_left.clone(),
-                on_start_done: self.on_start_done.clone(),
+                knots: self.knots.clone(),
+                knot_entries: [self.knots.len(); KnotState::ARRAYS.len()],
                 delay_buf: self.delay_buf.clone(),
-                delay_head: self.delay_head.clone(),
                 tick: self.tick,
                 phase: self.phase,
                 rng: self.rng,
@@ -618,14 +658,9 @@ impl Runtime {
         state.fingerprint = self.runtime_fingerprint();
         state.data.sense_values.clone_from(&self.sense_values);
         self.port_rows_into(&mut state.data.port_vals);
-        state.data.prev_in.clone_from(&self.prev_in);
-        state.data.prev_dec.clone_from(&self.prev_dec);
-        state.data.counter.clone_from(&self.counter);
-        state.data.flag.clone_from(&self.flag);
-        state.data.timer_left.clone_from(&self.timer_left);
-        state.data.on_start_done.clone_from(&self.on_start_done);
+        state.data.knots.clone_from(&self.knots);
+        state.data.knot_entries = [self.knots.len(); KnotState::ARRAYS.len()];
         state.data.delay_buf.clone_from(&self.delay_buf);
-        state.data.delay_head.clone_from(&self.delay_head);
         state.data.tick = self.tick;
         state.data.phase = self.phase;
         state.data.rng = self.rng;
@@ -646,15 +681,8 @@ impl Runtime {
         self.validate_checkpoint(state)?;
         self.sense_values.copy_from_slice(&state.data.sense_values);
         self.write_port_rows(&state.data.port_vals);
-        self.prev_in.copy_from_slice(&state.data.prev_in);
-        self.prev_dec.copy_from_slice(&state.data.prev_dec);
-        self.counter.copy_from_slice(&state.data.counter);
-        self.flag.copy_from_slice(&state.data.flag);
-        self.timer_left.copy_from_slice(&state.data.timer_left);
-        self.on_start_done
-            .copy_from_slice(&state.data.on_start_done);
+        self.knots.copy_from_slice(&state.data.knots);
         self.delay_buf.copy_from_slice(&state.data.delay_buf);
-        self.delay_head.copy_from_slice(&state.data.delay_head);
         // Effects are deliberately ephemeral. A disk load starts with an
         // empty outbox so a host never applies a prior frame twice.
         self.out_signals.clear();
@@ -695,18 +723,25 @@ impl Runtime {
         self.validate_snapshot_shapes(&state.data)?;
 
         #[cfg(feature = "signal-f32")]
-        for (field, values) in [
-            ("port_vals", &state.data.port_vals),
-            ("prev_in", &state.data.prev_in),
-            ("prev_dec", &state.data.prev_dec),
-            ("delay_buf", &state.data.delay_buf),
-        ] {
-            if let Some(knot) = first_nonfinite(values) {
-                return Err(RestoreError::InvalidSignal {
-                    field,
-                    knot,
-                    domain: crate::foundation::SignalDomain::Level,
-                });
+        {
+            let data = &state.data;
+            let first = |previous: fn(&KnotState) -> f32| {
+                let mut values = data.knots.iter().map(previous);
+                values.position(|value| !value.is_finite())
+            };
+            for (field, knot) in [
+                ("port_vals", first_nonfinite(&data.port_vals)),
+                ("prev_in", first(|knot| knot.prev_in)),
+                ("prev_dec", first(|knot| knot.prev_dec)),
+                ("delay_buf", first_nonfinite(&data.delay_buf)),
+            ] {
+                if let Some(knot) = knot {
+                    return Err(RestoreError::InvalidSignal {
+                        field,
+                        knot,
+                        domain: crate::foundation::SignalDomain::Level,
+                    });
+                }
             }
         }
 
@@ -730,24 +765,16 @@ impl Runtime {
             data.sense_values.len(),
         )?;
         check_len("port_vals", self.port_vals.len(), data.port_vals.len())?;
-        check_len("prev_in", self.prev_in.len(), data.prev_in.len())?;
-        check_len("prev_dec", self.prev_dec.len(), data.prev_dec.len())?;
-        check_len("counter", self.counter.len(), data.counter.len())?;
-        check_len("flag", self.flag.len(), data.flag.len())?;
-        check_len("timer_left", self.timer_left.len(), data.timer_left.len())?;
-        check_len(
-            "on_start_done",
-            self.on_start_done.len(),
-            data.on_start_done.len(),
-        )?;
+        for (field, entries) in KnotState::ARRAYS.into_iter().zip(data.knot_entries) {
+            check_len(field, self.knots.len(), entries)?;
+        }
         check_len("delay_buf", self.delay_buf.len(), data.delay_buf.len())?;
-        check_len("delay_head", self.delay_head.len(), data.delay_head.len())?;
         if data.rng == 0 {
             return Err(RestoreError::InvalidRng);
         }
         for (knot, resolved) in self.plan.knots.iter().enumerate() {
             if let crate::foundation::KnotKind::Timer { ticks, .. } = resolved.kind {
-                let remaining = data.timer_left[knot];
+                let remaining = data.knots[knot].timer_left;
                 if remaining > ticks {
                     return Err(RestoreError::InvalidTimer {
                         knot,
@@ -757,7 +784,7 @@ impl Runtime {
                 }
             }
             if let crate::foundation::KnotKind::Delay { ticks } = resolved.kind {
-                let head = data.delay_head[knot];
+                let head = data.knots[knot].delay_head;
                 if ticks == 0 {
                     if head != 0 {
                         return Err(RestoreError::InvalidDelayHead {
@@ -788,7 +815,7 @@ impl Runtime {
             }
             if let crate::foundation::KnotKind::Random { domain, .. } = resolved.kind {
                 #[cfg(feature = "signal-f32")]
-                if !f32::from_bits(data.counter[knot] as u32).is_finite() {
+                if !f32::from_bits(data.knots[knot].counter as u32).is_finite() {
                     return Err(RestoreError::InvalidSignal {
                         field: "counter.random_sample",
                         knot,
@@ -829,20 +856,20 @@ impl Runtime {
                 }),
                 KnotKind::Flag { .. } => entries.push(RuntimeStateEntry::Flag {
                     knot: name.clone(),
-                    value: data.flag[i],
+                    value: data.knots[i].flag,
                 }),
                 KnotKind::Counter => entries.push(RuntimeStateEntry::Counter {
                     knot: name.clone(),
-                    value: data.counter[i],
+                    value: data.knots[i].counter,
                 }),
                 KnotKind::Timer { .. } => entries.push(RuntimeStateEntry::Timer {
                     knot: name.clone(),
-                    remaining: data.timer_left[i],
+                    remaining: data.knots[i].timer_left,
                 }),
                 KnotKind::Delay { ticks } => {
                     let offset = delay_offsets[i];
                     let len = usize::from(*ticks);
-                    let head = usize::from(data.delay_head[i]);
+                    let head = usize::from(data.knots[i].delay_head);
                     let values = if len == 0 {
                         Vec::new()
                     } else {
@@ -855,19 +882,19 @@ impl Runtime {
                     entries.push(RuntimeStateEntry::Delay {
                         knot: name.clone(),
                         len: *ticks,
-                        head: data.delay_head[i],
+                        head: data.knots[i].delay_head,
                         values,
                     });
                 }
                 KnotKind::OnStart => entries.push(RuntimeStateEntry::OnStart {
                     knot: name.clone(),
-                    completed: data.on_start_done[i],
+                    completed: data.knots[i].on_start_done,
                 }),
                 KnotKind::Random { .. } => {
                     #[cfg(feature = "signal-f32")]
-                    let last_sample = f32::from_bits(data.counter[i] as u32);
+                    let last_sample = f32::from_bits(data.knots[i].counter as u32);
                     #[cfg(feature = "signal-i32")]
-                    let last_sample = data.counter[i];
+                    let last_sample = data.knots[i].counter;
                     entries.push(RuntimeStateEntry::Random {
                         knot: name.clone(),
                         last_sample,
@@ -877,7 +904,7 @@ impl Runtime {
                 KnotKind::RisingFromZero | KnotKind::FallingToZero | KnotKind::Change => entries
                     .push(RuntimeStateEntry::Edge {
                         knot: name.clone(),
-                        previous: data.prev_in[i],
+                        previous: data.knots[i].prev_in,
                     }),
                 _ => {}
             }
@@ -892,9 +919,12 @@ impl Runtime {
     }
 }
 
+/// Identify the executable contract independently of run order and storage layout.
+/// Hash resolved edges in author order. The weave id contributes its seed mix;
+/// the instance's random stream belongs to the checkpoint itself.
 pub(crate) fn runtime_fingerprint_for(
     knots: &[ResolvedKnot],
-    threads: &[(KnotId, PortSlot, KnotId, PortSlot)],
+    edges: &[Edge],
     path_names: &[String],
     cmd_names: &[String],
     max_emits_per_tick: u16,
@@ -907,12 +937,12 @@ pub(crate) fn runtime_fingerprint_for(
     for knot in knots {
         fingerprint_knot(&mut hash, knot, path_names, cmd_names);
     }
-    hash.usize(threads.len());
-    for &(from, from_slot, to, to_slot) in threads {
-        hash.u16(from.get());
-        hash.u8(from_slot.get());
-        hash.u16(to.get());
-        hash.u8(to_slot.get());
+    hash.usize(edges.len());
+    for edge in edges {
+        hash.u16(edge.from.get());
+        hash.u8(edge.from_slot.get());
+        hash.u16(edge.to.get());
+        hash.u8(edge.to_slot.get());
     }
     hash.usize(path_names.len());
     for path in path_names {
@@ -1264,7 +1294,7 @@ mod tests {
         ));
 
         let mut state = runtime.snapshot();
-        state.data.on_start_done.pop();
+        state.data.knot_entries[5] -= 1;
         assert!(matches!(
             runtime.restore(&state),
             Err(RestoreError::ShapeMismatch {
@@ -1335,7 +1365,7 @@ mod tests {
         );
 
         let mut bad = valid.clone();
-        bad.data.timer_left[timer] = 3;
+        bad.data.knots[timer].timer_left = 3;
         reject(
             bad,
             RestoreError::InvalidTimer {
@@ -1346,7 +1376,7 @@ mod tests {
         );
         for (knot, head, len) in [(ring, 3, 3), (passthrough, 1, 0)] {
             let mut bad = valid.clone();
-            bad.data.delay_head[knot] = head;
+            bad.data.knots[knot].delay_head = head;
             reject(bad, RestoreError::InvalidDelayHead { knot, head, len });
         }
         let mut bad = valid.clone();
@@ -1363,7 +1393,7 @@ mod tests {
         #[cfg(feature = "signal-f32")]
         {
             let mut bad = valid.clone();
-            bad.data.counter[random] = f32::NAN.to_bits() as i32;
+            bad.data.knots[random].counter = f32::NAN.to_bits() as i32;
             reject(
                 bad,
                 RestoreError::InvalidSignal {
@@ -1375,23 +1405,23 @@ mod tests {
 
             // Corrupt one backing buffer at a time so each diagnostic identifies its owner.
             macro_rules! nonfinite {
-                ($field:ident) => {{
+                ($field:literal, $($value:tt)+) => {{
                     let mut bad = valid.clone();
-                    bad.data.$field[1] = f32::INFINITY;
+                    bad.data.$($value)+ = f32::INFINITY;
                     reject(
                         bad,
                         RestoreError::InvalidSignal {
-                            field: stringify!($field),
+                            field: $field,
                             knot: 1,
                             domain: SignalDomain::Level,
                         },
                     );
                 }};
             }
-            nonfinite!(port_vals);
-            nonfinite!(prev_in);
-            nonfinite!(prev_dec);
-            nonfinite!(delay_buf);
+            nonfinite!("port_vals", port_vals[1]);
+            nonfinite!("prev_in", knots[1].prev_in);
+            nonfinite!("prev_dec", knots[1].prev_dec);
+            nonfinite!("delay_buf", delay_buf[1]);
         }
     }
 

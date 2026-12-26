@@ -1,8 +1,8 @@
 //! Compile a validated [`Weave`] into a plan shared by independent [`Runtime`]s.
 //!
-//! [`Schedule`] orders the knots for settling and places their values. Port rows
-//! and delay storage keep authored knot order, so handles and checkpoints stay
-//! independent of the execution plan.
+//! Compilation reuses the weave's resolved threads and checks the host's budget.
+//! [`Schedule`] assigns value slots in execution order. Port rows and delay
+//! storage keep authored knot order so checkpoints do not depend on that schedule.
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 
@@ -13,11 +13,10 @@ use std::vec::Vec;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::authoring::validate::{validate_compile_walk, CompileWalk};
-use crate::authoring::{Budget, Weave, WeaveDef};
+use crate::authoring::validate::validate_budget;
+use crate::authoring::{Budget, Weave};
 use crate::foundation::{
-    port_slot, ports_of, HostTime, KnotId, KnotKind, PortDir, PortSlot, Seed, Signal, SignalDomain,
-    ZERO,
+    ports_of, HostTime, KnotId, KnotKind, PortDir, PortSlot, Seed, Signal, SignalDomain, ZERO,
 };
 
 use crate::runtime_impl::error::{BindError, HandleError, RecipeEndpoint, RecipeResolveError};
@@ -51,10 +50,11 @@ impl Default for BindOpts {
     }
 }
 
+/// The host path or command name moves out of the kind into the plan's intern
+/// table. Its dense id identifies the name for effects and checkpoint fingerprints.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedKnot {
     pub(crate) kind: KnotKind,
-    /// For SignalOut / Emit after intern
     pub(crate) path: Option<u16>,
     pub(crate) cmd: Option<u16>,
 }
@@ -79,8 +79,8 @@ impl Default for CompileOpts {
 
 /// Immutable executable graph. Clones and fresh runtimes share its compiled tables.
 ///
-/// Compilation validates budgets and resolves names, ports, topology, dispatch and
-/// delay layouts once. Instantiation allocates only mutable state and outboxes;
+/// Compilation checks budgets, interns host names and schedules the validated
+/// connections once. Instantiation allocates only mutable state and outboxes;
 /// no runtime state or host handles are shared. Dropping this value does not
 /// invalidate its instances. Like [`Runtime`], this requires pointer-width atomics.
 #[derive(Clone)]
@@ -124,16 +124,10 @@ pub struct Runtime {
     /// Port rows indexed by `knot * MAX_PORTS + slot`. Current only while
     /// `ports_written`; otherwise the schedule maps ports to `values`.
     pub(crate) port_vals: Vec<Signal>,
-    /// Knot state for stateful runes
-    pub(crate) prev_in: Vec<Signal>,
-    pub(crate) prev_dec: Vec<Signal>,
-    pub(crate) counter: Vec<i32>,
-    pub(crate) flag: Vec<bool>,
-    pub(crate) timer_left: Vec<u16>,
-    pub(crate) on_start_done: Vec<bool>,
-    /// Delay ring: flat buffer + per-knot (offset, len, head).
+    /// What each knot remembers between looms, by knot index.
+    pub(crate) knots: Vec<KnotState>,
+    /// Contents of every delay ring. The plan holds the offsets and lengths.
     pub(crate) delay_buf: Vec<Signal>,
-    pub(crate) delay_head: Vec<u16>,
     pub(crate) out_signals: Vec<SignalOutSample>,
     pub(crate) out_emits: Vec<Emit>,
     pub(crate) dropped_emits: usize,
@@ -144,8 +138,22 @@ pub struct Runtime {
     pub(crate) ports_written: bool,
     /// Deterministic xorshift state for Random knots (never zero).
     pub(crate) rng: u64,
-    /// Copy of the plan fingerprint, preserving the existing const accessor.
+    /// Local copy so the const accessor need not dereference the shared plan.
     pub(crate) state_fingerprint: u64,
+}
+
+/// Memory of one knot. Its kind decides which fields it uses; the others stay
+/// zero. One row per knot lets a step reach all of its state with one lookup.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KnotState {
+    pub(crate) prev_in: Signal,
+    pub(crate) prev_dec: Signal,
+    /// Count, or the bits of the last sample of a Random knot.
+    pub(crate) counter: i32,
+    pub(crate) timer_left: u16,
+    pub(crate) delay_head: u16,
+    pub(crate) flag: bool,
+    pub(crate) on_start_done: bool,
 }
 
 pub(crate) const MAX_PORTS: usize = 8;
@@ -221,8 +229,7 @@ fn intern_command(
     Ok(id)
 }
 
-/// Add a delay extent while preserving the error reported by the original bind
-/// phase when the host architecture's usize capacity would overflow.
+/// Report a host-size overflow before narrowing the delay buffer to compact offsets.
 fn checked_delay_buffer_len(
     current_len: usize,
     len: usize,
@@ -237,11 +244,8 @@ fn checked_delay_buffer_len(
         })
 }
 
-/// Calculate the next delay-ring extent before allocating the backing buffer.
-///
-/// `current_len` is passed separately so the compact-index guard remains
-/// directly testable even though a validated weave cannot reach its impossible
-/// overflow state.
+/// Reserve a knot's ring in the shared delay buffer. Both its start offset
+/// and the total length must fit the runtime's compact representation.
 fn delay_buffer_layout(
     current_len: usize,
     len: usize,
@@ -264,21 +268,21 @@ fn delay_buffer_layout(
 }
 
 impl CompiledWeave {
-    /// Validate and consume a weave into dense executable state.
+    /// Check a validated weave against the host budget and compile a shared plan.
     ///
     /// # Errors
     ///
-    /// Returns [`BindError`] when budget validation fails, dense capacity is
-    /// exceeded, a port cannot be resolved, or topo order cannot be built.
+    /// Returns [`BindError`] if the weave exceeds a budget or runtime capacity,
+    /// or its knots cannot be placed in topological order.
     pub fn compile(weave: Weave, opts: CompileOpts) -> Result<Self, BindError> {
-        let walk = validate_compile_walk(&weave, &opts.budget).map_err(|source| {
+        let topo = validate_budget(&weave, &opts.budget, None).map_err(|source| {
             BindError::InvalidWeave {
                 weave_id: String::from(weave.id()),
                 source,
             }
         })?;
 
-        Self::bind_validated(weave, opts, walk, Vec::new(), Vec::new())
+        Self::bind_validated(weave, opts, topo, Vec::new(), Vec::new())
     }
 
     /// Lower a budget-checked weave using its topological order. Production starts
@@ -286,21 +290,21 @@ impl CompiledWeave {
     fn bind_validated(
         weave: Weave,
         opts: CompileOpts,
-        CompileWalk { topo, endpoints }: CompileWalk,
+        topo: Vec<KnotId>,
         mut path_names: Vec<String>,
         mut cmd_names: Vec<String>,
     ) -> Result<Self, BindError> {
-        let mut name_to_id = BTreeMap::new();
         let mut path_index: BTreeMap<String, u16> = BTreeMap::new();
         let mut cmd_index: BTreeMap<String, u16> = BTreeMap::new();
 
-        let def = WeaveDef::from(weave);
+        let (def, edges) = weave.into_parts();
         let mut weave_id = def.id;
         weave_id.shrink_to_fit();
+        let mut names = Vec::with_capacity(def.knots.len());
         let mut knots = Vec::with_capacity(def.knots.len());
         for (i, mut k) in def.knots.into_iter().enumerate() {
             let id = dense_knot_id(i, &weave_id)?;
-            name_to_id.insert(k.id, id);
+            names.push((k.id, id));
 
             // Resolved endpoint spellings live in the intern tables, not the kind.
             let (path, cmd) = match &mut k.kind {
@@ -343,56 +347,14 @@ impl CompiledWeave {
             cmd_names[usize::from(id)] = name;
         }
 
-        let mut threads = Vec::with_capacity(def.threads.len());
-        for (i, t) in def.threads.iter().enumerate() {
-            let (fk, tk) = if let Some(pairs) = &endpoints {
-                let (from, to) = pairs[i];
-                (KnotId::from_raw(from), KnotId::from_raw(to))
-            } else {
-                // Without a complete walk resolve both names before either port.
-                let fk =
-                    name_to_id
-                        .get(&t.from.knot)
-                        .ok_or_else(|| BindError::InvalidReference {
-                            weave_id: weave_id.clone(),
-                            knot: t.from.knot.clone(),
-                            port: t.from.port.clone(),
-                        })?;
-                let tk = name_to_id
-                    .get(&t.to.knot)
-                    .ok_or_else(|| BindError::InvalidReference {
-                        weave_id: weave_id.clone(),
-                        knot: t.to.knot.clone(),
-                        port: t.to.port.clone(),
-                    })?;
-                (*fk, *tk)
-            };
-            let fs = port_slot(&knots[usize::from(fk)].kind, &t.from.port).ok_or_else(|| {
-                BindError::InvalidReference {
-                    weave_id: weave_id.clone(),
-                    knot: t.from.knot.clone(),
-                    port: t.from.port.clone(),
-                }
-            })?;
-            let ts = port_slot(&knots[usize::from(tk)].kind, &t.to.port).ok_or_else(|| {
-                BindError::InvalidReference {
-                    weave_id: weave_id.clone(),
-                    knot: t.to.knot.clone(),
-                    port: t.to.port.clone(),
-                }
-            })?;
-            threads.push((fk, fs, tk, ts));
-        }
-        drop(endpoints);
-
         let n = knots.len();
         if topo.len() != n {
             return Err(BindError::InvalidTopology { weave_id });
         }
         // Counts become exclusive row ends; the sentinel stays at the total edge count.
         let mut offsets = alloc::vec![0usize; n + 1];
-        for &(_, _, to, _) in &threads {
-            offsets[usize::from(to)] += 1;
+        for edge in &edges {
+            offsets[usize::from(edge.to)] += 1;
         }
         let mut end = 0;
         for offset in &mut offsets {
@@ -401,11 +363,11 @@ impl CompiledWeave {
         }
         // Fill each row backwards in reverse author order. The cursors finish at
         // row starts, and the fingerprint still sees the original thread order.
-        let mut inbound_edges = alloc::vec![Default::default(); threads.len()];
-        for &(from, fs, to, ts) in threads.iter().rev() {
-            let cursor = &mut offsets[usize::from(to)];
+        let mut inbound_edges = alloc::vec![Default::default(); edges.len()];
+        for edge in edges.iter().rev() {
+            let cursor = &mut offsets[usize::from(edge.to)];
             *cursor -= 1;
-            inbound_edges[*cursor] = (from, fs, ts);
+            inbound_edges[*cursor] = (edge.from, edge.from_slot, edge.to_slot);
         }
 
         let mut clear_port_count = 0;
@@ -449,7 +411,7 @@ impl CompiledWeave {
         let seed_mix = fnv1a64(weave_id.as_bytes());
         let state_fingerprint = crate::runtime_impl::runtime_state::runtime_fingerprint_for(
             &knots,
-            &threads,
+            &edges,
             &path_names,
             &cmd_names,
             opts.max_emits_per_tick,
@@ -464,10 +426,12 @@ impl CompiledWeave {
                 act_signals,
                 act_emits,
                 knots,
-                name_to_id,
+                // Building from all names at once sorts them instead of inserting
+                // each into the tree.
+                name_to_id: names.into_iter().collect(),
                 path_names,
                 cmd_names,
-                inbound_edge_count: threads.len(),
+                inbound_edge_count: edges.len(),
                 clear_port_count,
                 schedule,
                 sense_domains,
@@ -500,14 +464,8 @@ impl CompiledWeave {
             sense_values: alloc::vec![ZERO; n],
             values: self.plan.schedule.values.clone(),
             port_vals: alloc::vec![ZERO; n * MAX_PORTS],
-            prev_in: alloc::vec![ZERO; n],
-            prev_dec: alloc::vec![ZERO; n],
-            counter: alloc::vec![0; n],
-            flag: alloc::vec![false; n],
-            timer_left: alloc::vec![0; n],
-            on_start_done: alloc::vec![false; n],
+            knots: alloc::vec![KnotState::default(); n],
             delay_buf: alloc::vec![ZERO; self.plan.delay_buffer_len],
-            delay_head: alloc::vec![0; n],
             out_signals: Vec::with_capacity(self.plan.act_signals),
             out_emits: Vec::with_capacity(
                 self.plan
@@ -658,6 +616,7 @@ impl Runtime {
     }
 
     /// Start a frame: set tick and clear acts and dropped-emit telemetry.
+    #[inline]
     pub fn begin_frame(&mut self, time: HostTime) {
         self.tick = time.tick;
         self.phase = 1;
@@ -667,6 +626,7 @@ impl Runtime {
     }
 
     /// Borrow for host sense writes (`set_sense` with dense ids only).
+    #[inline]
     pub fn port_writer(&mut self) -> PortWriter<'_> {
         PortWriter {
             owner: self.owner,
@@ -727,8 +687,8 @@ impl Runtime {
         Ok(self.port(self.checked_port_index(knot, slot)?))
     }
 
-    /// Read slot zero of a generated `SignalOut`. The binding resolves the
-    /// knot once, but replacing its runtime must still invalidate the handle.
+    /// Read a generated `SignalOut` at slot zero, even when restore cleared the
+    /// outbox. Replacing the runtime invalidates each cached output handle.
     #[cfg(feature = "declarations")]
     #[doc(hidden)]
     #[inline]
@@ -873,32 +833,20 @@ fn reserve_owner(owner: usize, weave_id: &str) -> Result<(), BindError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authoring::{KnotDef, PortRefDef, ThreadDef, Weave, WeaveDef};
+    use crate::authoring::weave::Edge;
+    use crate::authoring::{KnotDef, Weave, WeaveDef};
     use crate::foundation::{CalcOp, FlagPriority, KnotKind, NumericPath, SignalDomain, ONE};
     use crate::runtime_impl::kind_tag::KindTag;
     use std::vec;
 
-    fn unchecked_weave(id: &str, knots: Vec<KnotDef>, threads: Vec<ThreadDef>) -> Weave {
-        Weave::from_validated(WeaveDef {
+    fn unchecked_weave(id: &str, knots: Vec<KnotDef>, edges: Vec<Edge>) -> Weave {
+        let def = WeaveDef {
             id: String::from(id),
             numeric: NumericPath::compiled(),
             knots,
-            threads,
-        })
-    }
-
-    // Invalid references and unrepresentable knot counts cannot enter the budget
-    // walk. Exercise their lowering errors before the order length is checked.
-    fn bind_unchecked(id: &str, knots: Vec<KnotDef>, threads: Vec<ThreadDef>) -> BindError {
-        CompiledWeave::bind_validated(
-            unchecked_weave(id, knots, threads),
-            CompileOpts::default(),
-            CompileWalk::default(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .err()
-        .expect("malformed internal weave must not bind")
+            threads: Vec::new(),
+        };
+        Weave::from_validated(def, edges)
     }
 
     fn tag_of(plan: &CompiledPlan, kid: KnotId) -> KindTag {
@@ -1162,8 +1110,8 @@ mod tests {
         assert_eq!(rt.inbound_edge_count(), 2);
         assert_eq!(
             rt.plan.schedule.runs.len(),
-            2,
-            "senses are seeded, not evaluated"
+            1,
+            "senses are seeded and signals are copied, neither is evaluated"
         );
         let n_handle = rt.knot_id("n").unwrap();
         rt.set_port_checked(n_handle, PortSlot::new(0), ONE)
@@ -1172,75 +1120,17 @@ mod tests {
     }
 
     #[test]
-    fn defensive_bind_phase_rejects_invalid_internal_definitions() {
-        let constant = || knot("constant", KnotKind::constant(ONE, SignalDomain::Bool));
-        let out = || knot("out", KnotKind::signal_out("out", SignalDomain::Bool));
-
-        let error = bind_unchecked(
-            "missing-from",
-            vec![constant()],
-            vec![ThreadDef {
-                from: PortRefDef::new("missing", "out"),
-                to: PortRefDef::new("constant", "out"),
-            }],
-        );
-        assert!(matches!(
-            error,
-            BindError::InvalidReference { knot, port, .. } if knot == "missing" && port == "out"
-        ));
-
-        let error = bind_unchecked(
-            "missing-to",
-            vec![constant()],
-            vec![ThreadDef {
-                from: PortRefDef::new("constant", "out"),
-                to: PortRefDef::new("missing", "in"),
-            }],
-        );
-        assert!(matches!(
-            error,
-            BindError::InvalidReference { knot, port, .. } if knot == "missing" && port == "in"
-        ));
-
-        let error = bind_unchecked(
-            "missing-from-port",
-            vec![constant(), out()],
-            vec![ThreadDef {
-                from: PortRefDef::new("constant", "in"),
-                to: PortRefDef::new("out", "in"),
-            }],
-        );
-        assert!(matches!(
-            error,
-            BindError::InvalidReference { knot, port, .. } if knot == "constant" && port == "in"
-        ));
-
-        let error = bind_unchecked(
-            "missing-to-port",
-            vec![constant(), out()],
-            vec![ThreadDef {
-                from: PortRefDef::new("constant", "out"),
-                to: PortRefDef::new("out", "out"),
-            }],
-        );
-        assert!(matches!(
-            error,
-            BindError::InvalidReference { knot, port, .. } if knot == "out" && port == "out"
-        ));
-
+    fn defensive_bind_phase_rejects_a_cycle() {
+        let edge = |from, to| Edge {
+            from: KnotId::from_raw(from),
+            from_slot: PortSlot::new(1),
+            to: KnotId::from_raw(to),
+            to_slot: PortSlot::new(0),
+        };
         let cycle = unchecked_weave(
             "cycle",
             vec![knot("a", KnotKind::Not), knot("b", KnotKind::Not)],
-            vec![
-                ThreadDef {
-                    from: PortRefDef::new("a", "out"),
-                    to: PortRefDef::new("b", "in"),
-                },
-                ThreadDef {
-                    from: PortRefDef::new("b", "out"),
-                    to: PortRefDef::new("a", "in"),
-                },
-            ],
+            vec![edge(0, 1), edge(1, 0)],
         );
         let error = CompiledWeave::compile(cycle, CompileOpts::default())
             .err()
@@ -1263,7 +1153,16 @@ mod tests {
         let excessive_knots = (0..=(usize::from(u16::MAX) + 1))
             .map(|_| knot("", KnotKind::OnStart))
             .collect();
-        let error = bind_unchecked("too-many-knots", excessive_knots, Vec::new());
+        // Too many knots cannot enter the budget walk, so lower them directly.
+        let error = CompiledWeave::bind_validated(
+            unchecked_weave("too-many-knots", excessive_knots, Vec::new()),
+            CompileOpts::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .err()
+        .expect("the knot count must exceed the compact id space");
         assert_eq!(
             error,
             BindError::CapacityExceeded {
@@ -1362,10 +1261,7 @@ mod tests {
                 Vec::new(),
             ),
             CompileOpts::default(),
-            CompileWalk {
-                topo: vec![KnotId::from_raw(0)],
-                endpoints: None,
-            },
+            vec![KnotId::from_raw(0)],
             full_names,
             Vec::new(),
         )
@@ -1388,10 +1284,7 @@ mod tests {
                 Vec::new(),
             ),
             CompileOpts::default(),
-            CompileWalk {
-                topo: vec![KnotId::from_raw(0)],
-                endpoints: None,
-            },
+            vec![KnotId::from_raw(0)],
             Vec::new(),
             full_names,
         )

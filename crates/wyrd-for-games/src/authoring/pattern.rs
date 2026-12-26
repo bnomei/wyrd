@@ -1,14 +1,15 @@
-//! Reusable graph fragments: validated patterns expand into parent weaves.
+//! Reusable graph fragments with named input and output exports.
 //!
-//! A [`Pattern`] is an immutable inner weave plus named input/output exports.
-//! Include renames knots under `instance_id/` so multiple instances do not
-//! collide. Exported inputs may leave required ports unconnected in the inner
-//! graph; the parent must wire them after expand.
+//! [`Pattern::try_from`] checks the inner graph but lets exported inputs
+//! defer required connections and unresolved signal domains to the parent.
+//! [`crate::WeaveBuilder::include`] prefixes knot ids with the instance id,
+//! not the pattern id. Export names stay local to the instance.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::String;
 use std::vec::Vec;
 
+use crate::authoring::weave::Edge;
 use crate::foundation::{ports_of, PortDir};
 
 use crate::{KnotDef, PortRefDef, ThreadDef, ValidationError, WeaveDef};
@@ -40,6 +41,9 @@ impl PatternExportDef {
 }
 
 /// Editable pattern definition; convert with [`Pattern::try_from`].
+///
+/// Export names must be unique within each direction. An inner input port
+/// can have only one export and cannot also receive an internal thread.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -48,7 +52,7 @@ pub struct PatternDef {
     pub id: String,
     /// Inner weave expanded under `instance_id/` on include.
     pub inner: WeaveDef,
-    /// Required input ports the parent must wire after include.
+    /// Inputs available for parent wiring. Optional ports remain optional.
     pub inputs: Vec<PatternExportDef>,
     /// Output ports available as parent thread sources.
     pub outputs: Vec<PatternExportDef>,
@@ -59,6 +63,8 @@ pub struct PatternDef {
 pub struct Pattern {
     id: String,
     inner: WeaveDef,
+    /// One resolved edge per inner thread, in author order. Exports add no edges.
+    edges: Vec<Edge>,
     inputs: Vec<PatternExportDef>,
     outputs: Vec<PatternExportDef>,
 }
@@ -69,12 +75,17 @@ impl Pattern {
         &self.id
     }
 
-    /// Inner weave definition (knot ids must not contain `/` either).
+    /// Inner definition before expansion. Its knot ids contain no `/`, and
+    /// required inputs left for the parent can make it invalid on its own.
     pub fn inner(&self) -> &WeaveDef {
         &self.inner
     }
 
-    /// Input exports the parent must wire after include.
+    pub(super) fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    /// Input exports in declaration order. The parent must wire required ports.
     pub fn inputs(&self) -> &[PatternExportDef] {
         &self.inputs
     }
@@ -84,7 +95,7 @@ impl Pattern {
         &self.outputs
     }
 
-    /// Clone into the serializable definition form.
+    /// Clone the inner definition and exports without the derived edges.
     pub fn to_def(&self) -> PatternDef {
         PatternDef {
             id: self.id.clone(),
@@ -169,10 +180,12 @@ impl TryFrom<PatternDef> for Pattern {
             }
             check_export(lookup(&export.port.knot), export, PortDir::Out)?;
         }
-        crate::authoring::validate::validate_def_with_external_inputs(&def.inner, &external)?;
+        let edges =
+            crate::authoring::validate::validate_def_with_external_inputs(&def.inner, &external)?;
         Ok(Self {
             id: def.id,
             inner: def.inner,
+            edges,
             inputs: def.inputs,
             outputs: def.outputs,
         })

@@ -1,7 +1,8 @@
 //! Generate the boundary between typed graph wires and host values.
 //!
-//! A pattern borrows its caller's composer. A complete weave resolves dense
-//! handles once at bind, then reuses them for every sample and signal read.
+//! A pattern borrows its caller's composer. A named weave resolves typed
+//! input blocks and output handles once per runtime. Sampling follows field
+//! order, while reads address the settled ports independently of the outbox.
 
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
@@ -70,40 +71,42 @@ impl Graph {
         let body = &self.statements;
         let senses = self.senses.iter().map(Field::host_field);
         let signals = self.outputs.iter().map(Field::host_field);
-        let mut handles = TokenStream::new();
+        // Group only neighbors: a rejected level must leave later fields untouched.
+        let mut blocks = TokenStream::new();
         let mut resolve = TokenStream::new();
         let mut writes = TokenStream::new();
-        let mut reads = TokenStream::new();
-        for Field { name, domain } in &self.senses {
-            let key = name.unraw().to_string();
-            let handle = format_ident!("__sense_{}", name);
-            handles.extend(quote!(#handle: __wyrd::SenseId,));
-            resolve.extend(quote!(#handle: runtime.required_sense(#key)?,));
-            writes.extend(if domain == "Bool" {
-                quote!(writer.set_bool(self.#handle, senses.#name)?;)
-            } else if domain == "Count" {
-                quote!(writer.set_sense(self.#handle, __wyrd::from_count(senses.#name))?;)
-            } else {
-                quote!(writer.set_sense(self.#handle, senses.#name)?;)
+        let mut fields = &self.senses[..];
+        while let Some(first) = fields.first() {
+            let domain = &first.domain;
+            let len = fields.iter().take_while(|f| f.domain == *domain).count();
+            let (group, rest) = fields.split_at(len);
+            fields = rest;
+            let block = format_ident!("__sense_{}", first.name);
+            let names = group.iter().map(|f| f.name.unraw().to_string());
+            let inputs = group.iter().map(|f| &f.name);
+            blocks.extend(quote!(#block: __wyrd::__private::SenseBlock<__wyrd::#domain, #len>,));
+            resolve.extend(
+                quote!(#block: __wyrd::__private::SenseBlock::resolve(&runtime, [#(#names),*])?,),
+            );
+            writes.extend(quote!(self.#block.write(&mut __writer, [#(senses.#inputs),*])?;));
+        }
+        let reads = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, Field { name, domain })| {
+                let signal = quote!(self.runtime.signal_input(self.__signals[#i])?);
+                let value = if domain == "Bool" {
+                    quote!(__wyrd::is_truthy(#signal))
+                } else if domain == "Count" {
+                    quote!(#signal as i32)
+                } else {
+                    signal
+                };
+                quote!(#name: #value)
             });
-        }
-        for Field { name, domain } in &self.outputs {
-            let key = super::output_id(name);
-            let handle = format_ident!("__signal_{}", name);
-            handles.extend(quote!(#handle: __wyrd::runtime::KnotHandle,));
-            resolve.extend(quote!(#handle: runtime.required_knot(#key)?,));
-            // Read by dense handle, independently of the order in which the
-            // outbox was populated.
-            let value = quote!(self.runtime.signal_input(self.#handle)?);
-            let decoded = if domain == "Bool" {
-                quote!(__wyrd::is_truthy(#value))
-            } else if domain == "Count" {
-                quote!(#value as i32)
-            } else {
-                value
-            };
-            reads.extend(quote!(#name: #decoded,));
-        }
+        let signal_count = self.outputs.len();
+        let signal_names = self.outputs.iter().map(|f| super::output_id(&f.name));
         let lifecycle = if self.persistent {
             quote! {
                 /// Advance state once and append this pass's effects to the outbox.
@@ -137,9 +140,13 @@ impl Graph {
             /// Typed values of the declared signal paths.
             #[derive(Clone, Copy, Debug, PartialEq)]
             pub struct Signals { #(#signals,)* }
-            /// Reuse this binding across samples. It owns one runtime and the
-            /// handles resolved against that runtime.
-            pub struct Bound { runtime: __wyrd::Runtime, #handles }
+            /// Reuse this binding across samples. Its input blocks and output
+            /// handles belong to this runtime, even after an in-place restore.
+            pub struct Bound {
+                runtime: __wyrd::Runtime,
+                #blocks
+                __signals: [__wyrd::runtime::KnotHandle; #signal_count],
+            }
 
             /// Build the graph for inspection or budget checks without binding a runtime.
             /// Wiring and structural validation failures return a `BuildError`.
@@ -161,7 +168,11 @@ impl Graph {
             /// violations) and endpoint resolution failures.
             pub fn bind_with(opts: __wyrd::BindOpts) -> ::core::result::Result<Bound, __wyrd::RecipeError> {
                 let runtime = __wyrd::Runtime::bind(weave()?, opts)?;
-                Ok(Bound { #resolve runtime })
+                Ok(Bound {
+                    #resolve
+                    __signals: [#(runtime.required_knot(#signal_names)?),*],
+                    runtime,
+                })
             }
 
             impl Bound {
@@ -175,7 +186,7 @@ impl Graph {
                     -> ::core::result::Result<(), __wyrd::HandleError>
                 {
                     self.runtime.begin_frame(time);
-                    let mut writer = self.runtime.port_writer();
+                    let mut __writer = self.runtime.port_writer();
                     #writes
                     Ok(())
                 }
@@ -183,7 +194,7 @@ impl Graph {
                 /// Sampling alone leaves these values unchanged. Restoring a checkpoint
                 /// makes its outputs readable immediately, even with an empty outbox.
                 #vis fn signals(&self) -> ::core::result::Result<Signals, __wyrd::HandleError> {
-                    Ok(Signals { #reads })
+                    Ok(Signals { #(#reads,)* })
                 }
                 #lifecycle
             }

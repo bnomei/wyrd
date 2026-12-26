@@ -34,9 +34,9 @@ can split a choice into smaller groups. This limit applies to the optimization o
 still counts the full graph against its budgets.
 
 For example, a false `loaded` fact rules out every rate that requires cargo. A scan uses one
-bit per row to eliminate those rates together. It starts with the last row in source order and
-stops at the first machine word containing a match. Each word tests the distinct facts in the
-group. The winning row supplies both a value and a match bit, so a zero rate can beat a nonzero
+bit per row to eliminate those rates together. It starts with the last row in source order,
+tests 32 rows at a time and stops at the first match. Each step tests four neighboring facts
+at once. The winning row supplies both a value and a match bit, so a zero rate can beat a nonzero
 one. Timers, commands and random draws still run even if their values lose the choice.
 
 Expose any value you need every frame through `SignalOut`. **Reading a deferred intermediate

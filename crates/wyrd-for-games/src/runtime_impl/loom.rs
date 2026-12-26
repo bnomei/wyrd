@@ -1,9 +1,8 @@
-//! Settle a bound graph in one deterministic pass without allocating graph topology.
+//! Execute a bound graph's scheduled runs for one deterministic settle.
 //!
-//! Seed `SignalIn` and `OnStart`, then execute the scheduled runs. A choice
-//! scan computes both the winning row and its match bit. Deferred runs can
-//! reconstruct intermediate ports from settled values without sampling again,
-//! advancing timers, drawing random values or appending effects.
+//! Loom seeds `SignalIn` and `OnStart` once per pass. Choosing a row never
+//! skips the stateful knots that feed other rows. Only pure operations can
+//! be deferred for port reconstruction.
 
 #[cfg(any(test, feature = "signal-f32"))]
 use crate::foundation::SignalDomain;
@@ -12,15 +11,18 @@ use crate::foundation::{from_bool, is_truthy, signal_ops, FlagPriority, Signal, 
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::runtime_impl::bind::{CompiledPlan, Runtime};
+use crate::runtime_impl::bind::{CompiledPlan, KnotState, Runtime};
 use crate::runtime_impl::choice::WORD_BITS;
 use crate::runtime_impl::handles::{CmdId, HostPathId};
-use crate::runtime_impl::kind_tag::{KindTag, PureOp};
+use crate::runtime_impl::kind_tag::{KindTag, RunKind};
 use crate::runtime_impl::outbox::{Emit, SignalOutSample};
-use crate::runtime_impl::schedule::{Run, RunKind, ScanStep, Schedule, Step};
+use crate::runtime_impl::schedule::{Run, ScanStep, Schedule, Step, LANES};
 
 impl Runtime {
     /// Advance knot state once and append the resulting signals and commands to the outbox.
+    ///
+    /// Each list retains topological order within this pass. The new results
+    /// replace any direct port writes, even at the same host tick.
     ///
     /// Call [`Self::begin_frame`] to clear the previous frame's effects. Calling
     /// `loom` again without it advances the graph again and shares the same emit cap.
@@ -31,14 +33,8 @@ impl Runtime {
             owner: self.owner,
             sense_values: &self.sense_values,
             values: &mut self.values,
-            prev_in: &mut self.prev_in,
-            prev_dec: &mut self.prev_dec,
-            counter: &mut self.counter,
-            flag: &mut self.flag,
-            timer_left: &mut self.timer_left,
-            on_start_done: &mut self.on_start_done,
+            knots: &mut self.knots,
             delay_buf: &mut self.delay_buf,
-            delay_head: &mut self.delay_head,
             out_signals: &mut self.out_signals,
             out_emits: &mut self.out_emits,
             dropped_emits: &mut self.dropped_emits,
@@ -46,7 +42,7 @@ impl Runtime {
         };
         state.settle(&self.plan);
         self.ports_written = false;
-        // Phase 2 marks a completed loom pass; restore rejects checkpoints captured mid-settle.
+        // Restore accepts checkpoints only from a settled frame (phase 2).
         self.phase = 2;
     }
 }
@@ -57,14 +53,8 @@ struct LoomState<'a> {
     owner: usize,
     sense_values: &'a [Signal],
     values: &'a mut [Signal],
-    prev_in: &'a mut Vec<Signal>,
-    prev_dec: &'a mut Vec<Signal>,
-    counter: &'a mut Vec<i32>,
-    flag: &'a mut Vec<bool>,
-    timer_left: &'a mut Vec<u16>,
-    on_start_done: &'a mut Vec<bool>,
+    knots: &'a mut [KnotState],
     delay_buf: &'a mut [Signal],
-    delay_head: &'a mut [u16],
     out_signals: &'a mut Vec<SignalOutSample>,
     out_emits: &'a mut Vec<Emit>,
     dropped_emits: &'a mut usize,
@@ -77,50 +67,67 @@ impl LoomState<'_> {
     #[inline]
     fn settle(&mut self, plan: &CompiledPlan) {
         let schedule = &plan.schedule;
-        let slots = &mut self.values[1..][..schedule.sense_ins.len()];
-        if schedule.sense_block {
-            let first = usize::from(schedule.sense_ins[0]);
-            slots.copy_from_slice(&self.sense_values[first..][..slots.len()]);
-        } else {
-            for (slot, &kid) in slots.iter_mut().zip(&schedule.sense_ins) {
-                *slot = self.sense_values[usize::from(kid)];
-            }
+        // Sense storage follows knot IDs, but the destination slots are dense.
+        // Only the prefix of full, consecutive groups supports block copies.
+        let grouped = schedule.sense_blocks * LANES;
+        let (groups, singles) = schedule.sense_ins.split_at(grouped);
+        let (blocks, slots) = self.values[1..].split_at_mut(grouped);
+        for (block, group) in blocks
+            .chunks_exact_mut(LANES)
+            .zip(groups.chunks_exact(LANES))
+        {
+            block.copy_from_slice(&self.sense_values[usize::from(group[0])..][..LANES]);
+        }
+        for (slot, &kid) in slots.iter_mut().zip(singles) {
+            *slot = self.sense_values[usize::from(kid)];
         }
         for &(kid, slot) in &schedule.on_starts {
-            let done = core::mem::replace(&mut self.on_start_done[usize::from(kid)], true);
+            let done = core::mem::replace(&mut self.knots[usize::from(kid)].on_start_done, true);
             self.values[slot as usize] = from_bool(!done);
         }
 
-        for run in &schedule.runs[..schedule.loom_runs] {
+        let mut runs = &schedule.runs[..schedule.loom_runs];
+        while let Some((run, rest)) = runs.split_first() {
             if run.kind == RunKind::Steps {
                 for step in &schedule.steps[run.start as usize..][..run.len as usize] {
                     self.settle_step(plan, step);
                 }
+                runs = rest;
             } else {
-                settle_run(self.values, schedule, run);
+                runs = settle_pure(self.values, schedule, runs);
             }
         }
+        // Commands already occupy their own list. SignalOut has no readers
+        // or edge history, so sampling its settled inputs here is sufficient.
+        let samples = schedule
+            .signal_outs
+            .iter()
+            .map(|&(slot, path)| SignalOutSample {
+                path: HostPathId::new(self.owner, path),
+                value: self.values[slot as usize],
+            });
+        self.out_signals.extend(samples);
     }
 
     /// Settle one knot outside a pure run. Unwired inputs read slot zero, so
     /// tags record the optional wiring that must not look like a zero.
     #[inline]
     fn settle_step(&mut self, plan: &CompiledPlan, step: &Step) {
-        let ki = usize::from(step.kid);
+        let state = &mut self.knots[usize::from(step.kid)];
         let out = step.out as usize;
         let input = |values: &[Signal], port: usize| values[step.sources[port] as usize];
         let in0 = input(self.values, 0);
         self.values[out] = match step.tag {
             KindTag::RisingFromZero => {
-                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                let prev = core::mem::replace(&mut state.prev_in, in0);
                 from_bool(!is_truthy(prev) & is_truthy(in0))
             }
             KindTag::FallingToZero => {
-                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                let prev = core::mem::replace(&mut state.prev_in, in0);
                 from_bool(is_truthy(prev) & !is_truthy(in0))
             }
             KindTag::Change => {
-                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                let prev = core::mem::replace(&mut state.prev_in, in0);
                 from_bool(is_truthy(prev) != is_truthy(in0))
             }
             KindTag::Flag {
@@ -130,8 +137,8 @@ impl LoomState<'_> {
                 let [in1, in2] = [1, 2].map(|port| input(self.values, port));
                 let set = is_truthy(in0);
                 let reset = is_truthy(in1);
-                let toggle = enable_toggle && !is_truthy(self.prev_in[ki]) && is_truthy(in2);
-                let mut st = self.flag[ki];
+                let toggle = enable_toggle && !is_truthy(state.prev_in) && is_truthy(in2);
+                let mut st = state.flag;
                 match priority {
                     FlagPriority::ResetWins => {
                         if reset {
@@ -152,57 +159,57 @@ impl LoomState<'_> {
                         }
                     }
                 }
-                self.prev_in[ki] = in2;
-                self.flag[ki] = st;
+                state.prev_in = in2;
+                state.flag = st;
                 from_bool(st)
             }
             KindTag::Counter => {
                 let inc = in0;
                 let [dec, reset] = [1, 2].map(|port| input(self.values, port));
                 if is_truthy(reset) {
-                    self.counter[ki] = 0;
+                    state.counter = 0;
                 }
-                if !is_truthy(self.prev_in[ki]) && is_truthy(inc) {
-                    self.counter[ki] = self.counter[ki].saturating_add(1);
+                if !is_truthy(state.prev_in) && is_truthy(inc) {
+                    state.counter = state.counter.saturating_add(1);
                 }
-                if !is_truthy(self.prev_dec[ki]) && is_truthy(dec) {
-                    self.counter[ki] = self.counter[ki].saturating_sub(1);
+                if !is_truthy(state.prev_dec) && is_truthy(dec) {
+                    state.counter = state.counter.saturating_sub(1);
                 }
-                self.prev_in[ki] = inc;
-                self.prev_dec[ki] = dec;
-                crate::from_count(self.counter[ki])
+                state.prev_in = inc;
+                state.prev_dec = dec;
+                crate::from_count(state.counter)
             }
             KindTag::TimerPulseHold { ticks } => {
-                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                let prev = core::mem::replace(&mut state.prev_in, in0);
                 if !is_truthy(prev) && is_truthy(in0) {
-                    self.timer_left[ki] = ticks;
+                    state.timer_left = ticks;
                 }
-                let active = self.timer_left[ki] > 0;
+                let active = state.timer_left > 0;
                 if active {
-                    self.timer_left[ki] -= 1;
+                    state.timer_left -= 1;
                 }
                 from_bool(active)
             }
             KindTag::TimerFedCountdown { ticks } => {
-                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                let prev = core::mem::replace(&mut state.prev_in, in0);
                 if is_truthy(in0) {
                     if !is_truthy(prev) {
-                        self.timer_left[ki] = ticks;
+                        state.timer_left = ticks;
                     }
-                    if self.timer_left[ki] > 0 {
-                        self.timer_left[ki] -= 1;
+                    if state.timer_left > 0 {
+                        state.timer_left -= 1;
                     }
-                    from_bool(self.timer_left[ki] == 0)
+                    from_bool(state.timer_left == 0)
                 } else {
-                    self.timer_left[ki] = 0;
+                    state.timer_left = 0;
                     ZERO
                 }
             }
             KindTag::Delay { ticks, offset } => {
-                let head = usize::from(self.delay_head[ki]);
+                let head = usize::from(state.delay_head);
                 let index = usize::from(offset) + head;
                 let next = head + 1;
-                self.delay_head[ki] = if next == usize::from(ticks) {
+                state.delay_head = if next == usize::from(ticks) {
                     0
                 } else {
                     next as u16
@@ -270,7 +277,7 @@ impl LoomState<'_> {
                 low,
                 use_hysteresis,
             } => {
-                let prev = self.flag[ki];
+                let prev = state.flag;
                 let mut latched = prev;
                 if use_hysteresis {
                     if latched {
@@ -283,7 +290,7 @@ impl LoomState<'_> {
                 } else {
                     latched = in0 >= high;
                 }
-                self.flag[ki] = latched;
+                state.flag = latched;
                 self.values[out + 1] = from_bool(!prev & latched);
                 self.values[out + 2] = from_bool(prev & !latched);
                 from_bool(latched)
@@ -309,38 +316,32 @@ impl LoomState<'_> {
                         _ => ONE,
                     }
                 };
-                let prev = core::mem::replace(&mut self.prev_in[ki], in2);
+                let prev = core::mem::replace(&mut state.prev_in, in2);
                 let rising = !is_truthy(prev) && is_truthy(in2);
-                // Last sample is stashed in `counter` (shared rune storage).
+                // A gated draw holds the sample's raw bits in the knot's
+                // counter field, including for floating-point signals.
                 if rising || !require_gate {
                     let u = next_rng_u32(self.rng);
                     let o = match tag {
                         KindTag::RandomCount { .. } => random_count_in_range(u, min_v, max_v),
                         _ => random_level_in_range(u, min_v, max_v),
                     };
-                    self.counter[ki] = bit(o) as i32;
+                    state.counter = bit(o) as i32;
                     o
                 } else {
-                    from_bits(self.counter[ki] as u32)
+                    from_bits(state.counter as u32)
                 }
             }
-            KindTag::SignalOut => {
-                self.out_signals.push(SignalOutSample {
-                    path: HostPathId::new(self.owner, step.act),
-                    value: in0,
-                });
-                return;
-            }
             KindTag::EmitCommand { enable_wired } => {
-                // Unwired enable is treated as always on.
                 let enable = !enable_wired || is_truthy(input(self.values, 1));
-                let prev = core::mem::replace(&mut self.prev_in[ki], in0);
+                // Disabled and over-cap triggers still consume the rising edge.
+                let prev = core::mem::replace(&mut state.prev_in, in0);
                 if !is_truthy(prev) && is_truthy(in0) && enable {
                     push_emit(
                         self.out_emits,
                         self.dropped_emits,
                         plan.max_emits_per_tick,
-                        CmdId::new(self.owner, step.act),
+                        CmdId::new(self.owner, step.cmd),
                         input(self.values, 2),
                     );
                 }
@@ -350,83 +351,84 @@ impl LoomState<'_> {
     }
 }
 
-/// Settle the pure values that loom leaves out because only ports read them.
+/// Reconstruct deferred ports from the last loom's values, not pending sense
+/// writes. The pure suffix cannot advance knot state or append effects.
 pub(crate) fn settle_hidden(values: &mut [Signal], schedule: &Schedule) {
-    for run in &schedule.runs[schedule.loom_runs..] {
-        settle_run(values, schedule, run);
-    }
+    let steps = settle_pure(values, schedule, &schedule.runs[schedule.loom_runs..]);
+    debug_assert!(steps.is_empty(), "steps always settle in loom");
 }
 
-/// Settle one run whose outputs depend on nothing but other values.
-#[inline]
-fn settle_run(values: &mut [Signal], schedule: &Schedule, run: &Run) {
+/// Execute consecutive pure runs, returning the unprocessed slice starting
+/// at the next `Steps` run, if any.
+fn settle_pure<'a>(values: &mut [Signal], schedule: &Schedule, mut runs: &'a [Run]) -> &'a [Run] {
     let values = Cell::from_mut(values).as_slice_of_cells();
-    let sweep = Sweep {
-        values,
-        sources: &schedule.sources,
-        run,
-    };
-    let op = match run.kind {
-        RunKind::Pure(op) => op,
-        RunKind::Scan => return sweep.scan(schedule),
-        _ => return sweep.pick(schedule),
-    };
-    match op {
-        PureOp::Eq => sweep.each(|[a, b]| from_bool(a == b)),
-        PureOp::Ne => sweep.each(|[a, b]| from_bool(a != b)),
-        PureOp::Lt => sweep.each(|[a, b]| from_bool(a < b)),
-        PureOp::Lte => sweep.each(|[a, b]| from_bool(a <= b)),
-        PureOp::Gt => sweep.each(|[a, b]| from_bool(a > b)),
-        PureOp::Gte => sweep.each(|[a, b]| from_bool(a >= b)),
-        PureOp::Truthy => sweep.each(|[a]| from_bool(is_truthy(a))),
-        PureOp::Not => sweep.each(|[a]| from_bit(bit(a) ^ bit(ONE))),
-        PureOp::And2 => sweep.each(|[a, b]| from_bit(bit(a) & bit(b))),
-        PureOp::And3 => sweep.each(|[a, b, c]| from_bit(bit(a) & bit(b) & bit(c))),
-        PureOp::And4 => {
-            sweep.each(|[a, b, c, d]| from_bit(bit(a) & bit(b) & bit(c) & bit(d)));
-        }
-        PureOp::Or2 => sweep.each(|[a, b]| from_bit(bit(a) | bit(b))),
-        PureOp::Or3 => sweep.each(|[a, b, c]| from_bit(bit(a) | bit(b) | bit(c))),
-        PureOp::Or4 => {
-            sweep.each(|[a, b, c, d]| from_bit(bit(a) | bit(b) | bit(c) | bit(d)));
-        }
-        PureOp::Xor => sweep.each(|[a, b]| from_bit(bit(a) ^ bit(b))),
-        PureOp::Select => sweep.each(|[on, a, b]| select(on, a, b)),
-        PureOp::AddCount => sweep.each(|[a, b]| count_add(a, b)),
-        PureOp::AddLevel => sweep.each(|[a, b]| signal_ops::sat_add(a, b)),
-        PureOp::SubCount => sweep.each(|[a, b]| count_sub(a, b)),
-        PureOp::SubLevel => sweep.each(|[a, b]| signal_ops::sat_sub(a, b)),
-        PureOp::MulCount => sweep.each(|[a, b]| count_mul(a, b)),
-        PureOp::MulLevel => sweep.each(|[a, b]| signal_ops::mul(a, b)),
-        PureOp::DivCount => sweep.each(|[a, b]| count_div(a, b)),
-        PureOp::DivLevel => sweep.each(|[a, b]| signal_ops::div(a, b)),
-        PureOp::AbsCount => sweep.each(|[a]| count_abs(a)),
-        PureOp::AbsLevel => sweep.each(|[a]| level_abs(a)),
-        PureOp::NegCount => sweep.each(|[a]| count_neg(a)),
-        PureOp::NegLevel => sweep.each(|[a]| level_neg(a)),
-        PureOp::SqrtCount => sweep.each(|[a]| count_sqrt(a)),
-        PureOp::SqrtLevel => sweep.each(|[a]| level_sqrt(a)),
-        PureOp::Clamp => sweep.each(|[a, min, max]| {
-            if a < min {
-                min
-            } else if a > max {
-                max
-            } else {
-                a
+    while let Some((run, rest)) = runs.split_first() {
+        let sweep = Sweep {
+            values,
+            sources: &schedule.sources,
+            run,
+        };
+        match run.kind {
+            RunKind::Steps => break,
+            RunKind::Scan => sweep.scan(schedule),
+            RunKind::Pick => sweep.pick(schedule),
+            RunKind::Eq => sweep.each(|[a, b]| from_bool(a == b)),
+            RunKind::Ne => sweep.each(|[a, b]| from_bool(a != b)),
+            RunKind::Lt => sweep.each(|[a, b]| from_bool(a < b)),
+            RunKind::Lte => sweep.each(|[a, b]| from_bool(a <= b)),
+            RunKind::Gt => sweep.each(|[a, b]| from_bool(a > b)),
+            RunKind::Gte => sweep.each(|[a, b]| from_bool(a >= b)),
+            RunKind::Truthy => sweep.each(|[a]| from_bool(is_truthy(a))),
+            RunKind::Not => sweep.each(|[a]| from_bit(bit(a) ^ bit(ONE))),
+            RunKind::And2 => sweep.each(|[a, b]| from_bit(bit(a) & bit(b))),
+            RunKind::And3 => sweep.each(|[a, b, c]| from_bit(bit(a) & bit(b) & bit(c))),
+            RunKind::And4 => {
+                sweep.each(|[a, b, c, d]| from_bit(bit(a) & bit(b) & bit(c) & bit(d)));
             }
-        }),
-        PureOp::BoolToCount => {
-            sweep.each(|[a]| crate::foundation::from_count(i32::from(is_truthy(a))));
+            RunKind::Or2 => sweep.each(|[a, b]| from_bit(bit(a) | bit(b))),
+            RunKind::Or3 => sweep.each(|[a, b, c]| from_bit(bit(a) | bit(b) | bit(c))),
+            RunKind::Or4 => {
+                sweep.each(|[a, b, c, d]| from_bit(bit(a) | bit(b) | bit(c) | bit(d)));
+            }
+            RunKind::Xor => sweep.each(|[a, b]| from_bit(bit(a) ^ bit(b))),
+            RunKind::Select => sweep.each(|[on, a, b]| select(on, a, b)),
+            RunKind::AddCount => sweep.each(|[a, b]| count_add(a, b)),
+            RunKind::AddLevel => sweep.each(|[a, b]| signal_ops::sat_add(a, b)),
+            RunKind::SubCount => sweep.each(|[a, b]| count_sub(a, b)),
+            RunKind::SubLevel => sweep.each(|[a, b]| signal_ops::sat_sub(a, b)),
+            RunKind::MulCount => sweep.each(|[a, b]| count_mul(a, b)),
+            RunKind::MulLevel => sweep.each(|[a, b]| signal_ops::mul(a, b)),
+            RunKind::DivCount => sweep.each(|[a, b]| count_div(a, b)),
+            RunKind::DivLevel => sweep.each(|[a, b]| signal_ops::div(a, b)),
+            RunKind::AbsCount => sweep.each(|[a]| count_abs(a)),
+            RunKind::AbsLevel => sweep.each(|[a]| level_abs(a)),
+            RunKind::NegCount => sweep.each(|[a]| count_neg(a)),
+            RunKind::NegLevel => sweep.each(|[a]| level_neg(a)),
+            RunKind::SqrtCount => sweep.each(|[a]| count_sqrt(a)),
+            RunKind::SqrtLevel => sweep.each(|[a]| level_sqrt(a)),
+            RunKind::Clamp => sweep.each(|[a, min, max]| {
+                if a < min {
+                    min
+                } else if a > max {
+                    max
+                } else {
+                    a
+                }
+            }),
+            RunKind::BoolToCount => {
+                sweep.each(|[a]| crate::foundation::from_count(i32::from(is_truthy(a))));
+            }
+            RunKind::LevelToCount => sweep.each(|[a]| level_to_count(a)),
+            RunKind::CountToLevel => sweep.each(|[a]| count_to_level(a)),
+            RunKind::Identity => sweep.each(|[a]| a),
         }
-        PureOp::LevelToCount => sweep.each(|[a]| level_to_count(a)),
-        PureOp::CountToLevel => sweep.each(|[a]| count_to_level(a)),
-        PureOp::Identity => sweep.each(|[a]| a),
+        runs = rest;
     }
+    runs
 }
 
-/// One run of a pure operation over the value slots.
 struct Sweep<'a> {
-    /// Cells let outputs advance as a slice while later steps read them back.
+    /// Cells let a later operation read an earlier output in the same run.
     values: &'a [Cell<Signal>],
     sources: &'a [u32],
     run: &'a Run,
@@ -446,43 +448,49 @@ impl Sweep<'_> {
 
     fn scan(&self, schedule: &Schedule) {
         let outputs = &self.values[self.run.out as usize..][..self.run.len as usize * 2];
-        let scans = &schedule.scans[self.run.start as usize..];
+        let scans = &schedule.choices.scans[self.run.start as usize..];
         for (outputs, scan) in outputs.chunks_exact(2).zip(scans) {
             let row = self.first_row(schedule, scan);
             // The row is a private index, never a numeric signal. Picks read
             // its bits directly; only the separate match bit can reach a port.
             outputs[0].set(from_bits(row));
-            outputs[1].set(from_bool(row != 0));
+            outputs[1].set(from_bool(row != scan.rows));
         }
     }
 
-    /// One-based index of the first row whose facts all hold, or zero.
+    /// Return the lowest surviving row index. The unconditional fallback bit
+    /// guarantees a nonempty word before the scan can reach padding.
     #[inline]
     fn first_row(&self, schedule: &Schedule, scan: &ScanStep) -> u32 {
-        let facts = &self.sources[scan.facts as usize..][..scan.fact_count as usize];
-        let mut masks = &schedule.masks[scan.masks as usize..];
-        for first in (0..scan.rows).step_by(WORD_BITS) {
-            let count = (scan.rows - first).min(WORD_BITS as u32);
-            let mut rows = usize::MAX >> (WORD_BITS as u32 - count);
-            // True leaves all rows eligible. False clears every row requiring
-            // this fact. The low set bit of ONE works for both f32 and Q16.
-            for (&slot, &without) in facts.iter().zip(masks) {
-                let fact = bit(self.values[slot as usize].get()) >> bit(ONE).trailing_zeros();
-                rows &= without | ((fact & 1) as usize).wrapping_neg();
+        let blocks = &self.sources[scan.blocks as usize..][..scan.block_count as usize];
+        let mut masks = &schedule.choices.masks[scan.masks as usize..];
+        let mut first = 0;
+        loop {
+            let mut rows = [u32::MAX; LANES];
+            // Sign-extend the fact's bit at ONE's lowest set position (f32
+            // or Q16). True keeps all candidates; false eliminates the rows
+            // requiring this fact.
+            for (&block, without) in blocks.iter().zip(masks) {
+                let facts = &self.values[block as usize..][..LANES];
+                for ((rows, without), fact) in rows.iter_mut().zip(without).zip(facts) {
+                    let truth = (bit(fact.get()) << (31 - bit(ONE).trailing_zeros())) as i32 >> 31;
+                    *rows &= without | truth as u32;
+                }
             }
+            let rows = rows.into_iter().fold(u32::MAX, |all, rows| all & rows);
             if rows != 0 {
-                return first + rows.trailing_zeros() + 1;
+                return first + rows.trailing_zeros();
             }
-            masks = &masks[facts.len()..];
+            masks = &masks[blocks.len()..];
+            first += WORD_BITS as u32;
         }
-        0
     }
 
     fn pick(&self, schedule: &Schedule) {
         let outputs = &self.values[self.run.out as usize..][..self.run.len as usize];
         for (output, &start) in outputs
             .iter()
-            .zip(&schedule.picks[self.run.start as usize..])
+            .zip(&schedule.choices.picks[self.run.start as usize..])
         {
             let start = start as usize;
             let row = bit(self.values[self.sources[start] as usize].get()) as usize;
@@ -492,8 +500,6 @@ impl Sweep<'_> {
     }
 }
 
-/// Raw encoding. A Bool signal is zero, negative zero or one, so gates combine
-/// encodings and [`from_bit`] keeps the bits that can be set in a one.
 #[inline]
 fn bit(value: Signal) -> u32 {
     #[cfg(feature = "signal-f32")]
@@ -506,6 +512,8 @@ fn bit(value: Signal) -> u32 {
     }
 }
 
+/// Gate inputs are zero or one. Masking with `ONE` also strips the sign
+/// bit of a floating-point negative zero from the result.
 #[inline]
 fn from_bit(bits: u32) -> Signal {
     from_bits(bits & bit(ONE))
@@ -833,7 +841,6 @@ fn digitize_fast(
     }
 }
 
-/// Public-for-tests digitize via the same precompute path as loom (shipped code).
 #[cfg(test)]
 pub(crate) fn digitize_for_test(
     i: Signal,
@@ -972,11 +979,7 @@ fn level_sqrt(i: Signal) -> Signal {
     }
     #[cfg(feature = "signal-i32")]
     {
-        if i <= 0 {
-            0
-        } else {
-            isqrt_u48((i as u64) * (ONE as u64)) as i32
-        }
+        isqrt_u48(i.max(0) as u64 * ONE as u64) as i32
     }
 }
 
@@ -1035,15 +1038,10 @@ fn count_sqrt(i: Signal) -> Signal {
     }
     #[cfg(feature = "signal-i32")]
     {
-        if i <= 0 {
-            0
-        } else {
-            isqrt_u32(i as u32) as i32
-        }
+        isqrt_u32(i.max(0) as u32) as i32
     }
 }
 
-/// `no_std` square root for the float signal path.
 #[cfg(feature = "signal-f32")]
 #[inline]
 fn sqrt_f32(value: f32) -> f32 {
@@ -1090,7 +1088,7 @@ mod sqrt_f32_tests {
     }
 }
 
-/// Floor square root of `0 < n < 2^48`, enough for a Level times `ONE`.
+/// Floor square root of `n < 2^48`, enough for a Level times `ONE`.
 ///
 /// The table estimate of `1 / sqrt(n)` takes one Newton step. Subtracting 2 keeps it below
 /// the true value, so the product is the root or one less and a single comparison settles it.
@@ -1098,12 +1096,14 @@ mod sqrt_f32_tests {
 #[cfg(feature = "signal-i32")]
 #[inline]
 fn isqrt_u48(n: u64) -> u64 {
-    debug_assert!(n > 0 && n < 1 << 48);
-    let shift = n.leading_zeros() & !1;
+    debug_assert!(n < 1 << 48);
+    // Keep the shift even and below 64. For zero, subtracting 2 wraps
+    // the estimate, but multiplying it by m = 0 still gives zero.
+    let shift = n.leading_zeros() & 62;
     let m = (n << shift) >> 32;
     let y = inv_sqrt_estimate(m);
     let correction = (3 << 31) - ((m * ((y * y) >> 31)) >> 30);
-    let y = ((y * correction) >> 32) - 2;
+    let y = ((y * correction) >> 32).wrapping_sub(2);
     let root = (m * y) >> (30 + (shift >> 1));
     let next = root + 1;
     if next * next <= n {
@@ -1113,13 +1113,13 @@ fn isqrt_u48(n: u64) -> u64 {
     }
 }
 
-/// Floor square root of `n > 0`. The table estimate alone is within one of the root here.
+/// Floor square root of `n`. The table estimate alone is within one of the root here.
 #[cfg(feature = "signal-i32")]
 #[inline]
 fn isqrt_u32(n: u32) -> u32 {
-    debug_assert!(n > 0);
     let shift = n.leading_zeros() & !1;
-    let m = u64::from(n << shift);
+    // Widen first: zero requires a shift of 32.
+    let m = u64::from(n) << shift;
     let root = (m * inv_sqrt_estimate(m)) >> (46 + (shift >> 1));
     let next = root + 1;
     if next * next <= u64::from(n) {
@@ -1155,7 +1155,8 @@ const fn isqrt_by_bits(mut n: u64) -> u64 {
 }
 
 /// Start value (upper 20 bits) and slope (lower 12) of each line, by the top byte of `m`.
-/// Entries below 64 are unused; the full 256 let a mask replace the bounds check.
+/// Of the entries below 64 only the first is used, for zero; the full 256 let a mask replace
+/// the bounds check.
 #[cfg(feature = "signal-i32")]
 static INV_SQRT: [u32; 256] = {
     let mut table = [0; 256];
@@ -1180,7 +1181,7 @@ static INV_SQRT: [u32; 256] = {
 #[test]
 fn isqrt_is_exact_where_the_root_changes() {
     // An estimate that is too high fails just below a square, one that is too low fails on it.
-    for root in (1..65_536u64).chain((65_536..1 << 24).step_by(251)) {
+    for root in (0..65_536u64).chain((65_536..1 << 24).step_by(251)) {
         let square = root * root;
         assert_eq!(isqrt_by_bits(square), root);
         assert_eq!(isqrt_u48(square), root);
