@@ -20,7 +20,9 @@ copy senses / OnStart → settle the schedule
 ```
 
 Constants and unwired inputs keep their places in the array, so no pass rewrites them. Random
-knots share one stream and always draw in topological order.
+knots share one stream and always draw in topological order. Each outbox list keeps its own
+topological order. A disabled command or a command dropped by the cap still consumes its
+trigger's rising edge. Holding the trigger high cannot retry it on the next frame.
 
 The per-tick work therefore grows with the active graph and its effects, rather than with string
 lookups or topology construction. It is a full settle, not a dirty-node incremental evaluator.
@@ -37,7 +39,10 @@ For example, a false `loaded` fact rules out every rate that requires cargo. A s
 bit per row to eliminate those rates together. It starts with the last row in source order,
 tests 32 rows at a time and stops at the first match. Each step tests four neighboring facts
 at once. The winning row supplies both a value and a match bit, so a zero rate can beat a nonzero
-one. Timers, commands and random draws still run even if their values lose the choice.
+one. When all candidate values and the fallback are ready at the start of the pass, the scan
+can copy the winner immediately. A computed value, such as a threshold crossing, waits for
+its producer on this pass. Timers, commands and random draws still run even if their values
+lose the choice.
 
 Expose any value you need every frame through `SignalOut`. **Reading a deferred intermediate
 with `get_port_checked` allocates** a temporary buffer and reconstructs the skipped operations
@@ -68,9 +73,14 @@ representative loaded graph on the target hardware.
 
 After bind, `begin_frame`, sense writes, one `loom` and reading the outbox need no allocations.
 Each stateless `eval` starts a new frame, so a hundred calls can share one host tick and reuse
-the same buffers. Calling `loom` repeatedly *without* `begin_frame` appends effects and can grow
-the outbox. The `zero_alloc_loom` test counts allocator calls while a choice settles, its outputs
-are read and `snapshot_into` refreshes a warm checkpoint.
+the same binding. Generated bindings write directly into the runtime's stored senses. Only a
+successful sample copies that row into the graph, settles it and reads the resolved outputs.
+If a field fails validation, earlier writes remain in the stored senses. Retry with a complete
+sample.
+
+Calling `loom` repeatedly *without* `begin_frame` appends effects and can grow the outbox.
+The `zero_alloc_loom` test counts allocator calls while a choice settles, its outputs are read
+and `snapshot_into` refreshes a warm checkpoint.
 
 This is deliberately narrower than a global no-allocation promise. Your host can still allocate
 while sampling, applying effects, logging, building command vectors, running Bevy systems, or doing
@@ -80,10 +90,10 @@ any other game work. On the hottest path, iterate the runtime outbox directly; t
 ## Numeric paths and constrained hosts
 
 `wyrd-for-games` supports either `signal-f32` or Q16 `signal-i32`. The latter is useful when the
-host wants predictable fixed-point signals; binding prepares specialized map plans and the runtime
-uses bounded integer implementations where appropriate. This is not a universal performance
-ranking: profile the actual knot mix on the actual device. `wyrd-for-games-bevy` is f32-only
-because Bevy types are float-native.
+host wants predictable fixed-point signals. Bind prepares a plan for each `Map` and `Digitize`.
+The runtime groups compatible operations into runs and keeps each knot's range and rounding
+rules. Profile the actual knot mix on the target device before choosing a signal path for
+speed. `wyrd-for-games-bevy` is f32-only because Bevy types are float-native.
 
 For a Playdate-class host, use `wyrd-for-games` directly, bind on room load, resolve handles once,
 and profile a representative graph on physical hardware.
@@ -115,6 +125,12 @@ cargo bench -p wyrd-for-games --no-default-features \
 
 # Q16 behaviour on the target toolchain
 cargo bench -p wyrd-for-games --no-default-features --features "std,signal-i32"
+
+# Compare a chain at the high endpoint with 64 parallel knots at the midpoint.
+cargo bench -p wyrd-for-games --no-default-features --features "std,signal-i32" \
+  --bench settle_iso -- iso_eval_digitize_high_endpoint_chain
+cargo bench -p wyrd-for-games --no-default-features --features "std,signal-i32" \
+  --bench runtime_foundation -- numeric_digitize_midpoint_parallel_64
 ```
 
 The repository includes runtime chain, catalog, stateful, bind, and isolated evaluation benchmarks,

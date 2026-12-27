@@ -82,7 +82,7 @@ through `SignalOut`: inspecting a deferred choice intermediate with
 
 ## Stability and continuation snapshots
 
-Wyrd 0.9 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
+Wyrd 0.10 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
 patch releases preserve the public Rust API unless the changelog calls out a
 required correction.
 

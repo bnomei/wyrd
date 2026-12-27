@@ -11,7 +11,7 @@ Wyrd is a Rust library for composing game behavior as validated signal graphs. Y
 `Weave`, bind it once into dense runtime state, sample host inputs, settle the graph, and apply
 its outputs back to your game.
 
-**Status:** Wyrd 0.9 is a pre-1.0 release line. CI checks the engine-neutral crate, optional
+**Status:** Wyrd 0.10 is a pre-1.0 release line. CI checks the engine-neutral crate, optional
 declaration compiler, Bevy adapter, feature matrix, public Rustdoc and package manifests.
 The publish workflow cross-checks the packaged crates. Minor 0.x releases may make breaking public-API
 changes; patch releases preserve the public Rust API unless the changelog calls out a required
@@ -80,7 +80,7 @@ This writes the following dependency entry:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.9.0" }
+wyrd = { package = "wyrd-for-games", version = "0.10.0" }
 ```
 
 To verify a checkout with a small end-to-end test:
@@ -274,8 +274,8 @@ Add both published packages under their library target names:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.9.0" }
-wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.9.0" }
+wyrd = { package = "wyrd-for-games", version = "0.10.0" }
+wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.10.0" }
 ```
 
 Use the adapter through `wyrd_bevy` alongside the engine-neutral `wyrd` API.
@@ -362,7 +362,7 @@ path and the allocator supplied by the host application:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.9.0", default-features = false, features = ["alloc", "signal-i32"] }
+wyrd = { package = "wyrd-for-games", version = "0.10.0", default-features = false, features = ["alloc", "signal-i32"] }
 ```
 
 Bind a Weave when loading a room or scene, resolve its dense sense/path handles
@@ -377,14 +377,14 @@ claim.
 
 ## Performance
 
-Bind once and measure the work your game repeats. On a 32-row freight table, Wyrd 0.9.0
-evaluated **100 candidates in 4.58 µs with f32 and 4.29 µs with Q16**. Each candidate
-supplied its own inputs and read two outputs at the same host tick. Building and binding
-the table took 118 µs and 114 µs respectively, outside the timed batch.
+Bind once and measure the work your game repeats. On a 32-row freight table, Wyrd 0.10.0
+evaluated **100 candidates in 3.31 µs with f32 and 2.96 µs with Q16**. Each `eval` call
+wrote one candidate's inputs, settled the graph and read two outputs at the same host tick.
+Building and binding the table took 115 µs and 116 µs respectively, outside the timed batch.
 
 These are medians of eight Divan run medians on one x86-64 Intel Xeon CPU with Rust 1.97.1
-and release LTO. Small graphs and chains of a single operation can behave differently.
-See the [0.9.0 changelog](CHANGELOG.md#090---2026-12-26) for the comparison with 0.8.0 and
+and release LTO. Some small and stateful graphs took longer than in 0.9.0.
+See the [0.10.0 changelog](CHANGELOG.md#0100---2026-12-27) for the comparison and
 the [performance model](docs/concepts/performance-model.md) for the Q16 command and setup costs.
 
 ```bash

@@ -4,6 +4,32 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## 0.10.0 - 2026-12-27
+
+On the 32-row freight table, **100 evaluations on one binding took 27.8% less time with f32
+and 31.3% less with Q16** than in 0.9.0. Existing declarations need no edits. Update the core
+and Bevy adapter together. The `declarations` feature selects the matching compiler.
+
+- Named `eval` calls copy the sampled senses into the graph in one pass and read outputs from
+  slots resolved at bind. A rejected input still stops the sample before the graph settles.
+- Ordered choices can read the winning value during the scan when all values are ready.
+  Computed values, including threshold crossings, still come from the current pass.
+- The runtime groups compatible `Map` and `Digitize` knots into runs. A chain of 64 Q16
+  `Digitize` knots took 63.3% less time at the high endpoint. At the midpoint, 64 parallel
+  Q16 knots took 10.0% less time.
+- The runtime collects `EmitCommand` results in one pass after the graph settles. Outbox
+  order, trigger edges, random draws and the checkpoint format stay the same.
+
+Building and binding the freight table took 0.9% longer with f32 and 2.5% longer with Q16.
+Some small graphs also took longer: the shrine chamber's full host tick rose from 52 to 61 ns
+with f32 and from 50 to 55 ns with Q16. One 13-row Q16 choice took 8.8% longer.
+
+Divan percentages are median changes across eight alternating pairs of run medians on one
+pinned x86-64 Intel Xeon CPU, using Rust 1.97.1 with release LTO. To compare `v0.9.0` and
+`v0.10.0`, run the two `named_weave` commands [below](#080---2026-12-26) on each tag. The
+[performance guide](docs/concepts/performance-model.md#measure-the-right-thing) also shows
+how to measure the two `Digitize` workloads separately.
+
 ## 0.9.0 - 2026-12-26
 
 Wyrd 0.9.0 speeds up repeated decisions on a bound graph. Update the core and Bevy adapter
