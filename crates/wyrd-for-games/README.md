@@ -85,7 +85,7 @@ through `SignalOut`: inspecting a deferred choice intermediate with
 Use the outbox for ordered effects. For one current level, resolve
 `runtime.required_output(path)?` once and call `runtime.signal(handle)?`.
 If several outputs share the path, use `required_sink(knot_name)` instead.
-In-place restore preserves handles and restores levels even though it clears the outbox.
+Restore preserves handles and saved levels but clears the outbox.
 
 With `declarations`, a persistent `weave!` can add `view { tick; signal(open);
 remaining(hold) -> left; }` after `threads`. Use `bound.view()?` for the live frame
@@ -110,27 +110,19 @@ an owned diagnostic report with all the names.
 
 ## Stability and continuation snapshots
 
-Wyrd 0.10 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
-patch releases preserve the public Rust API unless the changelog calls out a
-required correction.
+Wyrd 0.11 is pre-1.0. Minor releases may change the public Rust API. Patch
+releases preserve it unless the changelog calls out a required correction.
 
-`Runtime::snapshot` captures the mutable state needed to continue one bound
-runtime deterministically. `Runtime::restore` validates the snapshot format,
-numeric path, executable fingerprint, and buffer shape before changing
-the runtime. Use `Runtime::snapshot_into` when repeated captures should reuse
-owned buffers. Compare two `RuntimeState` values directly for exact continuation
-equality, including hidden random state and signal bits. Equal views only mean
-that the selected fields agree.
+Call `Runtime::snapshot` after applying the frame's outbox and before the next
+`begin_frame`. Use `snapshot_into` to reuse the checkpoint's buffers. Compare
+`RuntimeState` values for exact continuation equality, including the random
+stream and signal bits. Equal views only mean the selected fields agree.
 
-`RuntimeState` is opaque in Rust but serializable through the optional `serde`
-feature as Wyrd's versioned checkpoint contract. Capture it after `loom` and
-after the host has applied that frame's outbox, before the next `begin_frame`;
-outbox effects are intentionally not saved or replayed. Games own their wider
-save schema and host effects. Use `Runtime::bind_restored` to load into a fresh
-runtime and `RuntimePreset` / `bind_with_preset` for authored named Flag,
-Counter, and SignalIn starting values. Persist game progress in a host-owned format. Use a runtime snapshot only
-with the same bound executable contract; do not assume compatibility across
-minor releases or different Weaves.
+Keep typed checkpoints for rollback. Use the optional `serde` feature to store
+them in your game's save format. `Runtime::restore` checks compatibility and
+state before changing the runtime. `Runtime::bind_restored` resumes in a fresh
+instance. To start a new run with chosen Flag, Counter or SignalIn values, use
+`RuntimePreset` and `bind_with_preset`.
 
 ## Tiered examples
 

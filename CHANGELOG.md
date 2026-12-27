@@ -4,6 +4,38 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
+## 0.11.0 - Unreleased
+
+Read a settled frame or a checkpoint without advancing the graph. Existing declarations
+need no edits. Update the core and Bevy adapter together. The `declarations` feature
+selects the matching compiler.
+
+- Add a [`view` block](README.md#read-a-frame-without-advancing-it) to a persistent `weave!`
+  or bind a standalone `view!` to a compiled plan. Read selected signals, knot state and
+  delay queues without allocating a report. Readers work across instances of the same plan.
+- For one output, resolve `required_output` by path or `required_sink` by knot name and
+  call `Runtime::signal`. Restoring a checkpoint preserves the level and clears the outbox.
+- Use `CompiledWeave::checked_state` to validate a checkpoint once for several readers.
+  `RuntimeState` equality checks every saved field, including signal bits and the random
+  stream, without allocating. [E04](crates/wyrd-for-games/src/examples/tier_e/e04_state_views.rs)
+  shows how to retry a frame before applying its effects.
+- In-memory snapshots share the compiled plan and normally store settled values instead
+  of full port rows. Serialization reconstructs deferred choice ports. The checkpoint
+  format stays at version 2.
+- `Runtime::tick` and `RuntimeState::tick` expose the host tick. `RecipeInstance::split_mut`
+  lets a host borrow its resolved ports while updating the runtime.
+
+The [`cycles_100`](docs/concepts/performance-model.md#measure-the-right-thing) benchmark
+saves, samples and settles 100 frames, reading the checkpoint and live state each time.
+With views the batch took **9.89 µs with Q16 and 10.30 µs with f32**, versus 156.5 µs and
+156.2 µs with owned reports. Both cases exclude binding. Times are medians of eight Divan
+run medians on one x86-64 Intel Xeon CPU with Rust 1.97.1 and release LTO.
+
+Compared with the [initial state views](https://github.com/bnomei/wyrd/commit/f1ca314d4c26ee31577cc618ab9774ba7e5cf388),
+the rollback case took 55% less time with Q16 and 57% less with f32. On a separate 46-knot
+Q16 controller, 100 advances on reused runtimes took 50% less time with views and 4% more
+with owned reports. These percentages are medians across eight alternating pairs.
+
 ## 0.10.0 - 2026-12-27
 
 On the 32-row freight table, **100 evaluations on one binding took 27.8% less time with f32

@@ -11,11 +11,9 @@ Wyrd is a Rust library for composing game behavior as validated signal graphs. Y
 `Weave`, bind it once into dense runtime state, sample host inputs, settle the graph, and apply
 its outputs back to your game.
 
-**Status:** Wyrd 0.10 is a pre-1.0 release line. CI checks the engine-neutral crate, optional
-declaration compiler, Bevy adapter, feature matrix, public Rustdoc and package manifests.
-The publish workflow cross-checks the packaged crates. Minor 0.x releases may make breaking public-API
-changes; patch releases preserve the public Rust API unless the changelog calls out a required
-correction.
+These examples target Wyrd 0.11.0. Check [crates.io](https://crates.io/crates/wyrd-for-games)
+for the latest published version. Before 1.0, minor releases may change the public Rust API.
+Patch releases preserve it unless the [changelog](CHANGELOG.md) calls out a required correction.
 
 **Engine-neutral** · **`no_std` + `alloc`** · **`f32` or Q16 `i32` signals** · **Bevy 0.20 adapter**
 
@@ -77,11 +75,11 @@ Add the engine-neutral package under the `wyrd` crate name:
 cargo add wyrd-for-games --rename wyrd
 ```
 
-This writes the following dependency entry:
+For 0.11.0, the dependency entry is:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.10.0" }
+wyrd = { package = "wyrd-for-games", version = "0.11.0" }
 ```
 
 To verify a checkout with a small end-to-end test:
@@ -189,9 +187,8 @@ shows how to share a pattern, read rows from a table and keep a timer across tic
 
 ### Read a frame without advancing it
 
-In this checkout, resolve a single output once with `runtime.required_output(path)?`
-and read its level with `runtime.signal(handle)?`. The outbox records ordered effects
-instead. Restoring a save clears the outbox but preserves the saved level.
+For one output, resolve `runtime.required_output(path)?` once and read its level with
+`runtime.signal(handle)?`. Restoring a checkpoint clears the outbox but preserves the level.
 
 For several facts, enable `declarations` and put a `view` after `threads` in a persistent
 weave. A lamp can still be on when its timer reaches zero. Read both facts directly:
@@ -225,13 +222,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let now = lamp.view()?;
     assert_eq!((now.tick, now.lit, now.left), (2, true, 0));
+    let save = lamp.runtime().snapshot();
+    assert_eq!(lamp.view_at(&save)?, now);
     Ok(())
 }
 ```
 
 `view()` reads the live frame. `view_at(&save)` checks and reads a checkpoint without
-restoring it. Both leave effects alone and allocate nothing. For a graph built elsewhere, bind a
-standalone `view!` to its compiled plan. See [E04: Preview and retry a frame](crates/wyrd-for-games/src/examples/tier_e/e04_state_views.rs).
+restoring it. Neither read allocates or consumes effects. For a graph built elsewhere,
+bind a standalone `view!` to its compiled plan. See [E04: Preview and retry a frame](crates/wyrd-for-games/src/examples/tier_e/e04_state_views.rs).
 
 ## How a host tick works
 
@@ -311,12 +310,12 @@ for complete, compile-checked lessons.
 WyrdSet::Sample → WyrdSet::Loom → WyrdSet::Apply
 ```
 
-Add both published packages under their library target names:
+Use the same version for the core and adapter:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.10.0" }
-wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.10.0" }
+wyrd = { package = "wyrd-for-games", version = "0.11.0" }
+wyrd_bevy = { package = "wyrd-for-games-bevy", version = "0.11.0" }
 ```
 
 Use the adapter through `wyrd_bevy` alongside the engine-neutral `wyrd` API.
@@ -370,9 +369,9 @@ Enable exactly one of `signal-f32` and `signal-i32`.
 | `signal-f32` (default) | `wyrd-for-games` | Floating-point signal path; uses `libm` for `no_std` square root |
 | `signal-i32` | `wyrd-for-games` | Q16 integer signal path for constrained hosts |
 | `declarations` | `wyrd-for-games` | Named `weave!`, `pattern!` and `view!` modules with typed bindings, including `no_std` + `alloc` hosts |
-| `serde` | `wyrd-for-games` | Serde derives for author definitions |
-| `serde-ron` | `wyrd-for-games` | RON load/save with validation on load |
-| `serde-json` | `wyrd-for-games` | JSON load/save with validation on load |
+| `serde` | `wyrd-for-games` | Serde support for graph definitions and checkpoints |
+| `serde-ron` | `wyrd-for-games` | RON codecs for weaves and checkpoints |
+| `serde-json` | `wyrd-for-games` | JSON codecs for weaves and checkpoints |
 | `schema` | `wyrd-for-games` | Opt-in `std` + `serde` JSON Schema support for graph and recipe manifests |
 | `bevy_log` | `wyrd-for-games-bevy` | Forwards Bevy's `bevy_log` feature |
 
@@ -388,13 +387,18 @@ Before a release, CI compares the current API with the latest published packages
 configured docs.rs feature surfaces. The publish workflow verifies the package artifacts before
 publishing the optional compiler, core and Bevy adapter in dependency order.
 
-`WeaveDef` and `PatternDef` are validated authoring formats, but their serialized representation is
-not yet a cross-minor compatibility promise. [`RuntimeState`](crates/wyrd-for-games/src/runtime_impl/runtime_state.rs)
-is opaque in Rust but has a versioned optional-Serde checkpoint format. Capture it only after graph
-evaluation and host apply, before the next frame; outbox effects are never restored. A restore checks its
-format version, executable fingerprint, and buffer shape before mutating a runtime. Wrap game
-progress in a host-owned save format and use `RuntimeState` only when both runtimes use the same
-bound executable contract.
+`WeaveDef` and `PatternDef` describe graphs. Their serialized formats may change across
+minor releases. [`RuntimeState`](crates/wyrd-for-games/src/runtime_impl/runtime_state.rs)
+captures one graph's continuation. Take a snapshot after applying the outbox and before
+the next frame.
+
+For rollback, keep the typed checkpoint and reuse its buffers with `snapshot_into`.
+Compare checkpoints directly for exact equality, including the random stream. Serialize
+only when saving to storage or sending the checkpoint to another host.
+
+The JSON and RON codecs validate a weave when loading it. A decoded checkpoint still
+needs a compatible plan. Call `plan.checked_state(&save)?` to inspect it or
+`runtime.restore(&save)?` to resume. A rejected restore leaves the runtime unchanged.
 
 ## Playdate / constrained hosts
 
@@ -403,7 +407,7 @@ path and the allocator supplied by the host application:
 
 ```toml
 [dependencies]
-wyrd = { package = "wyrd-for-games", version = "0.10.0", default-features = false, features = ["alloc", "signal-i32"] }
+wyrd = { package = "wyrd-for-games", version = "0.11.0", default-features = false, features = ["alloc", "signal-i32"] }
 ```
 
 Bind a Weave when loading a room or scene, resolve its dense sense/path handles
@@ -418,18 +422,14 @@ claim.
 
 ## Performance
 
-Bind once and measure the work your game repeats. On a 32-row freight table, Wyrd 0.10.0
-evaluated **100 candidates in 3.31 µs with f32 and 2.96 µs with Q16**. Each `eval` call
-wrote one candidate's inputs, settled the graph and read two outputs at the same host tick.
-Building and binding the table took 115 µs and 116 µs respectively, outside the timed batch.
-
-These are medians of eight Divan run medians on one x86-64 Intel Xeon CPU with Rust 1.97.1
-and release LTO. Some small and stateful graphs took longer than in 0.9.0.
-See the [0.10.0 changelog](CHANGELOG.md#0100---2026-12-27) for the comparison and
-the [performance model](docs/concepts/performance-model.md) for the Q16 command and setup costs.
+Measure setup separately from repeated calls. `eval_100` evaluates 100 candidates on one
+binding. `cycles_100` compares state views and owned reports over 100 frames, reading a
+checkpoint and the live graph on each frame. The [performance guide](docs/concepts/performance-model.md)
+covers Q16, binding costs and checkpoint reuse.
 
 ```bash
 cargo bench -p wyrd-for-games --features declarations --bench named_weave -- eval_100
+cargo bench -p wyrd-for-games --features declarations --bench state_views -- cycles_100
 ```
 
 ## Validate changes

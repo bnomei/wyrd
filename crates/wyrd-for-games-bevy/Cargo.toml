@@ -27,7 +27,7 @@ bevy_log = ["bevy/bevy_log"]
 # Headless hosts do not need Bevy's default renderer stack.
 bevy = { version = "0.20.1", default-features = false }
 # The adapter uses f32. The core crate tests Q16 separately.
-wyrd = { package = "wyrd-for-games", path = "../wyrd-for-games", version = "0.10.0", default-features = false, features = ["std", "signal-f32"] }
+wyrd = { package = "wyrd-for-games", path = "../wyrd-for-games", version = "0.11.0", default-features = false, features = ["std", "signal-f32"] }
 
 [dev-dependencies]
 divan = "0.1"
