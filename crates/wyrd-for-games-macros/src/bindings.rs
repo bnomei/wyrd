@@ -1,8 +1,9 @@
 //! Generate the boundary between typed graph wires and host values.
 //!
 //! A pattern borrows its caller's composer. A named weave resolves typed
-//! input blocks and output handles once per runtime. Sampling follows field
-//! order, while reads address the settled ports independently of the outbox.
+//! input blocks once per runtime. Stateless `eval` reads output slots as soon
+//! as the graph settles. Persistent `signals` reads through knot handles so
+//! restored ports remain visible even when the outbox is empty.
 
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
@@ -72,6 +73,8 @@ impl Graph {
         let senses = self.senses.iter().map(Field::host_field);
         let signals = self.outputs.iter().map(Field::host_field);
         // Group only neighbors: a rejected level must leave later fields untouched.
+        // Senses are the graph's first knots, so a field's position is its knot.
+        let mut names = Vec::new();
         let mut blocks = TokenStream::new();
         let mut resolve = TokenStream::new();
         let mut writes = TokenStream::new();
@@ -79,23 +82,31 @@ impl Graph {
         while let Some(first) = fields.first() {
             let domain = &first.domain;
             let len = fields.iter().take_while(|f| f.domain == *domain).count();
+            let start = self.senses.len() - fields.len();
             let (group, rest) = fields.split_at(len);
             fields = rest;
             let block = format_ident!("__sense_{}", first.name);
-            let names = group.iter().map(|f| f.name.unraw().to_string());
+            let senses = group.iter().map(|f| f.name.unraw().to_string());
             let inputs = group.iter().map(|f| &f.name);
-            blocks.extend(quote!(#block: __wyrd::__private::SenseBlock<__wyrd::#domain, #len>,));
-            resolve.extend(
-                quote!(#block: __wyrd::__private::SenseBlock::resolve(&runtime, [#(#names),*])?,),
+            blocks.extend(
+                quote!(#block: __wyrd::__private::SenseBlock<__wyrd::#domain, #start, #len>,),
             );
-            writes.extend(quote!(self.#block.write(&mut __writer, [#(senses.#inputs),*])?;));
+            resolve.extend(
+                quote!(#block: __wyrd::__private::SenseBlock::resolve(&runtime, [#(#senses),*])?,),
+            );
+            writes.extend(quote!(#block.write(__writer, [#(senses.#inputs),*])?;));
+            names.push(block);
         }
         let reads = self
             .outputs
             .iter()
             .enumerate()
             .map(|(i, Field { name, domain })| {
-                let signal = quote!(self.runtime.signal_input(self.__signals[#i])?);
+                let signal = if self.persistent {
+                    quote!(self.runtime.signal_input(self.__signals[#i])?)
+                } else {
+                    quote!(__signals[#i])
+                };
                 let value = if domain == "Bool" {
                     quote!(__wyrd::is_truthy(#signal))
                 } else if domain == "Count" {
@@ -105,10 +116,41 @@ impl Graph {
                 };
                 quote!(#name: #value)
             });
+        let sense_count = self.senses.len();
         let signal_count = self.outputs.len();
         let signal_names = self.outputs.iter().map(|f| super::output_id(&f.name));
+        let (signals_type, resolve_signals) = if self.persistent {
+            (
+                quote!([__wyrd::runtime::KnotHandle; #signal_count]),
+                quote!([#(runtime.required_knot(#signal_names)?),*]),
+            )
+        } else {
+            (
+                quote!(__wyrd::__private::Evaluation<#sense_count, #signal_count>),
+                quote!(__wyrd::__private::Evaluation::resolve(&runtime, [#(#signal_names),*])?),
+            )
+        };
         let lifecycle = if self.persistent {
             quote! {
+                /// Start a frame, clear the previous outbox and write all senses.
+                ///
+                /// A rejected write returns a `HandleError` without rolling back
+                /// earlier writes. Resample the full frame successfully before `loom`.
+                pub fn sample(&mut self, time: __wyrd::HostTime, senses: &Senses)
+                    -> ::core::result::Result<(), __wyrd::HandleError>
+                {
+                    let Self { runtime, #(#names,)* .. } = self;
+                    runtime.begin_frame(time);
+                    let __writer = &mut runtime.port_writer();
+                    #writes
+                    Ok(())
+                }
+                /// Read the last settled outputs without advancing state or draining the outbox.
+                /// Sampling alone leaves these values unchanged. Restoring a checkpoint
+                /// makes its outputs readable immediately, even with an empty outbox.
+                pub fn signals(&self) -> ::core::result::Result<Signals, __wyrd::HandleError> {
+                    Ok(Signals { #(#reads,)* })
+                }
                 /// Advance state once and append this pass's effects to the outbox.
                 /// Each call advances timers and edge history, even at the same host tick.
                 pub fn loom(&mut self) { self.runtime.loom(); }
@@ -120,19 +162,23 @@ impl Graph {
             quote! {
                 /// Evaluate one independent candidate, even at the same tick as the last.
                 ///
-                /// Each call starts a frame, writes every sense and settles once. If a
-                /// write fails (for example, a non-finite f32 level), the graph does
-                /// not settle. Retry with a complete, corrected sample.
+                /// Each call starts a frame, writes senses in declaration order and
+                /// settles once. A rejected value (such as a non-finite f32 level)
+                /// leaves earlier writes in place and the outbox empty. The graph
+                /// does not settle. Retry with a complete, corrected sample.
                 pub fn eval(&mut self, time: __wyrd::HostTime, senses: &Senses)
                     -> ::core::result::Result<Signals, __wyrd::HandleError>
                 {
-                    self.sample(time, senses)?;
-                    self.runtime.loom();
-                    self.signals()
+                    let Self { runtime, __signals, #(#names,)* } = self;
+                    runtime.begin_frame(time);
+                    let __signals = __signals.run(runtime, |__writer| {
+                        #writes
+                        Ok(())
+                    })?;
+                    Ok(Signals { #(#reads,)* })
                 }
             }
         };
-        let vis = self.persistent.then(|| quote!(pub));
         quote! {
             /// A complete sample of host facts.
             #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,12 +186,12 @@ impl Graph {
             /// Typed values of the declared signal paths.
             #[derive(Clone, Copy, Debug, PartialEq)]
             pub struct Signals { #(#signals,)* }
-            /// Reuse this binding across samples. Its input blocks and output
-            /// handles belong to this runtime, even after an in-place restore.
+            /// Reuse this binding across samples. Its resolved inputs and outputs
+            /// belong to this runtime, even after an in-place restore.
             pub struct Bound {
                 runtime: __wyrd::Runtime,
                 #blocks
-                __signals: [__wyrd::runtime::KnotHandle; #signal_count],
+                __signals: #signals_type,
             }
 
             /// Build the graph for inspection or budget checks without binding a runtime.
@@ -170,7 +216,7 @@ impl Graph {
                 let runtime = __wyrd::Runtime::bind(weave()?, opts)?;
                 Ok(Bound {
                     #resolve
-                    __signals: [#(runtime.required_knot(#signal_names)?),*],
+                    __signals: #resolve_signals,
                     runtime,
                 })
             }
@@ -178,24 +224,6 @@ impl Graph {
             impl Bound {
                 /// Inspect the runtime and its ordered outbox.
                 pub fn runtime(&self) -> &__wyrd::Runtime { &self.runtime }
-                /// Start a frame, clear the previous outbox and write all senses.
-                ///
-                /// A rejected write returns a `HandleError` without rolling back
-                /// earlier writes. Resample the full frame successfully before `loom`.
-                #vis fn sample(&mut self, time: __wyrd::HostTime, senses: &Senses)
-                    -> ::core::result::Result<(), __wyrd::HandleError>
-                {
-                    self.runtime.begin_frame(time);
-                    let mut __writer = self.runtime.port_writer();
-                    #writes
-                    Ok(())
-                }
-                /// Read the last settled outputs without advancing state or draining the outbox.
-                /// Sampling alone leaves these values unchanged. Restoring a checkpoint
-                /// makes its outputs readable immediately, even with an empty outbox.
-                #vis fn signals(&self) -> ::core::result::Result<Signals, __wyrd::HandleError> {
-                    Ok(Signals { #(#reads,)* })
-                }
                 #lifecycle
             }
         }

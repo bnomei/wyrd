@@ -46,7 +46,8 @@ macro_rules! __declare {
     };
 }
 
-/// Engine path, typed sense blocks and allocation helpers for exported macros.
+/// Engine path, typed sampling and evaluation handles, and allocation helpers
+/// for exported macros.
 ///
 /// Expansions work with renamed dependencies and `no_std + alloc` callers.
 /// Handwritten code should use the crate root instead.
@@ -54,7 +55,7 @@ macro_rules! __declare {
 pub mod __private {
     pub use crate as api;
     #[cfg(feature = "declarations")]
-    pub use crate::runtime_impl::SenseBlock;
+    pub use crate::runtime_impl::{Evaluation, SenseBlock};
     pub use crate::std::string::String;
     pub use crate::std::vec::Vec;
     pub use alloc::format;

@@ -90,41 +90,42 @@ impl PortWriter<'_> {
     }
 }
 
-/// A run of consecutive `SignalIn` knots with one domain and one owner.
+/// A nonempty block of `N` consecutive `SignalIn` knots starting at `START`.
 ///
 /// Only the declaration compiler uses this handle. Keep its storage private:
 /// even a hidden macro helper can be called directly by downstream Rust code.
 #[cfg(feature = "declarations")]
-pub struct SenseBlock<D, const N: usize> {
+pub struct SenseBlock<D, const START: usize, const N: usize> {
     owner: usize,
-    start: usize,
     domain: core::marker::PhantomData<D>,
 }
 
 #[cfg(feature = "declarations")]
-impl<D: crate::WireDomain, const N: usize> SenseBlock<D, N> {
+impl<D: crate::WireDomain, const START: usize, const N: usize> SenseBlock<D, START, N> {
     /// Check every name, domain and position once, before the first sample.
     pub fn resolve(
         rt: &crate::Runtime,
         names: [&str; N],
     ) -> Result<Self, crate::RecipeResolveError> {
-        let mut start = 0;
-        for (offset, name) in names.into_iter().enumerate() {
+        if N == 0 || START.saturating_add(N) > rt.plan.sense_domains.len() {
+            return Err(crate::RecipeResolveError::Invalid {
+                endpoint: crate::RecipeEndpoint::SignalIn,
+                name: "senses".into(),
+                reason: "expected a nonempty block within the graph",
+            });
+        }
+        for (expected, name) in (START..).zip(names) {
             let index = usize::from(rt.required_sense(name)?.get());
-            if offset == 0 {
-                start = index;
-            }
-            if index != start + offset || rt.plan.sense_domains[index] != Some(D::DOMAIN) {
+            if index != expected || rt.plan.sense_domains[index] != Some(D::DOMAIN) {
                 return Err(crate::RecipeResolveError::Invalid {
                     endpoint: crate::RecipeEndpoint::SignalIn,
                     name: name.into(),
-                    reason: "expected consecutive senses of the declared domain",
+                    reason: "expected consecutive senses of the declared position and domain",
                 });
             }
         }
         Ok(Self {
             owner: rt.owner,
-            start,
             domain: core::marker::PhantomData,
         })
     }
@@ -134,12 +135,12 @@ impl<D: crate::WireDomain, const N: usize> SenseBlock<D, N> {
         if self.owner != writer.owner {
             return Err(HandleError::ForeignRuntime { handle: "sense" });
         }
-        Ok(&mut writer.sense_values[self.start..][..N])
+        Ok(&mut writer.sense_values[START..][..N])
     }
 }
 
 #[cfg(feature = "declarations")]
-impl<const N: usize> SenseBlock<crate::Bool, N> {
+impl<const START: usize, const N: usize> SenseBlock<crate::Bool, START, N> {
     /// Encode only Rust booleans, so a fractional signal cannot enter a Boolean slot.
     #[inline]
     pub fn write(&self, writer: &mut PortWriter<'_>, values: [bool; N]) -> Result<(), HandleError> {
@@ -150,7 +151,7 @@ impl<const N: usize> SenseBlock<crate::Bool, N> {
 }
 
 #[cfg(feature = "declarations")]
-impl<const N: usize> SenseBlock<crate::Count, N> {
+impl<const START: usize, const N: usize> SenseBlock<crate::Count, START, N> {
     /// Encode whole counts at the precision of the active signal path.
     #[inline]
     pub fn write(&self, writer: &mut PortWriter<'_>, values: [i32; N]) -> Result<(), HandleError> {
@@ -161,7 +162,7 @@ impl<const N: usize> SenseBlock<crate::Count, N> {
 }
 
 #[cfg(feature = "declarations")]
-impl<const N: usize> SenseBlock<crate::Level, N> {
+impl<const START: usize, const N: usize> SenseBlock<crate::Level, START, N> {
     /// Stop at the first invalid level, retaining preceding writes in declaration order.
     #[inline]
     pub fn write(
@@ -175,7 +176,7 @@ impl<const N: usize> SenseBlock<crate::Level, N> {
         if let Some(offset) = values.iter().position(|value| !value.is_finite()) {
             slots[..offset].copy_from_slice(&values[..offset]);
             return Err(HandleError::DomainValue {
-                sense: SenseId::new(self.owner, (self.start + offset) as u16),
+                sense: SenseId::new(self.owner, (START + offset) as u16),
                 domain: SignalDomain::Level,
             });
         }

@@ -836,7 +836,6 @@ mod tests {
     use crate::authoring::weave::Edge;
     use crate::authoring::{KnotDef, Weave, WeaveDef};
     use crate::foundation::{CalcOp, FlagPriority, KnotKind, NumericPath, SignalDomain, ONE};
-    use crate::runtime_impl::kind_tag::KindTag;
     use std::vec;
 
     fn unchecked_weave(id: &str, knots: Vec<KnotDef>, edges: Vec<Edge>) -> Weave {
@@ -847,11 +846,6 @@ mod tests {
             threads: Vec::new(),
         };
         Weave::from_validated(def, edges)
-    }
-
-    fn tag_of(plan: &CompiledPlan, kid: KnotId) -> KindTag {
-        let mut steps = plan.schedule.steps.iter();
-        steps.find(|step| step.kid == kid).unwrap().tag
     }
 
     fn knot(id: &str, kind: KnotKind) -> KnotDef {
@@ -882,7 +876,7 @@ mod tests {
         b.connect(from, to).unwrap();
         let weave = b.build().unwrap();
         let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
-        assert_eq!(rt.plan.schedule.sense_ins, [KnotId::from_raw(0)]);
+        assert_eq!(rt.plan.schedule.senses, [(KnotId::from_raw(0), 1)]);
         assert!(rt.plan.schedule.on_starts.is_empty());
         assert_eq!(
             rt.values[..],
@@ -906,13 +900,15 @@ mod tests {
             },
         )
         .unwrap();
-        let em = *rt.plan.name_to_id.get("em").expect("em knot");
-        assert!(matches!(
-            tag_of(&rt.plan, em),
-            KindTag::EmitCommand {
-                enable_wired: false
-            }
-        ));
+        let emits = rt.plan.schedule.emits.iter();
+        let slots: Vec<_> = emits
+            .map(|emit| [emit.trigger, emit.enable, emit.payload])
+            .collect();
+        assert_eq!(
+            slots,
+            [[1, 1, 0]],
+            "the unwired enable reads the trigger, the unwired payload reads zero"
+        );
     }
 
     #[test]

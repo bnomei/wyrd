@@ -303,7 +303,10 @@ fn a_replaced_runtime_rejects_the_binding_and_keeps_its_own_senses() {
 
 #[test]
 fn typed_sense_blocks_require_consecutive_inputs_of_the_declared_domain() {
-    use wyrd::{__private::SenseBlock, Bool, Count, RecipeResolveError};
+    use wyrd::{
+        __private::{Evaluation, SenseBlock},
+        Bool, Count, RecipeResolveError,
+    };
 
     let table = freight::bind().unwrap();
     let rt = table.runtime();
@@ -313,16 +316,40 @@ fn typed_sense_blocks_require_consecutive_inputs_of_the_declared_domain() {
         ["damaged", "heat"],
     ] {
         assert!(matches!(
-            SenseBlock::<Bool, 2>::resolve(rt, names),
+            SenseBlock::<Bool, 0, 2>::resolve(rt, names),
             Err(RecipeResolveError::Invalid { .. })
         ));
     }
-    assert!(SenseBlock::<Count, 1>::resolve(rt, ["loaded"]).is_err());
-    let days = SenseBlock::<Count, 2>::resolve(rt, ["day", "due"]).unwrap();
+    assert!(SenseBlock::<Count, 0, 1>::resolve(rt, ["loaded"]).is_err());
+    assert!(SenseBlock::<Count, 99, 0>::resolve(rt, []).is_err());
+    // A short row would leave the last sense at its previous settled value.
+    assert!(Evaluation::<5, 0>::resolve(rt, []).is_err());
+    assert!(Evaluation::<99, 0>::resolve(rt, []).is_err());
+    assert!(Evaluation::<6, 1>::resolve(rt, ["loaded"]).is_err());
+    let days = SenseBlock::<Count, 4, 2>::resolve(rt, ["day", "due"]).unwrap();
     let mut other = wyrd::Runtime::bind(freight::weave().unwrap(), BindOpts::default()).unwrap();
+    let loaded = other.sense_id("loaded").unwrap();
+    let sample = Evaluation::<6, 0>::resolve(&other, []).unwrap();
+    other.begin_frame(HostTime { tick: 1 });
     assert_eq!(
-        days.write(&mut other.port_writer(), [3, 7]),
+        sample.run(&mut other, |writer| {
+            writer.set_sense(loaded, wyrd::ONE)?;
+            days.write(writer, [3, 7])
+        }),
         Err(HandleError::ForeignRuntime { handle: "sense" })
+    );
+    assert!(other.outbox().signals().is_empty());
+    assert!(other
+        .inspect_state()
+        .entries
+        .contains(&wyrd::RuntimeStateEntry::Sense {
+            knot: "loaded".into(),
+            value: wyrd::ONE,
+        }));
+    let eval = Evaluation::<6, 0>::resolve(rt, []).unwrap();
+    assert_eq!(
+        eval.run(&mut other, |_| Ok(())),
+        Err(HandleError::ForeignRuntime { handle: "knot" })
     );
 }
 

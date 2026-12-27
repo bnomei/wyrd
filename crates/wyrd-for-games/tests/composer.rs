@@ -377,6 +377,14 @@ fn last_uses_source_order_not_value_or_label_order() {
             .collect();
         let result = c.last("choose", &fallback, &rows)?;
         let index = c.last("index", &no_row, &indices)?;
+        // These values are not constants. They must settle before the choice.
+        let mut negated = Vec::new();
+        for (label, _, value, _) in &inputs {
+            negated.push(c.neg(format!("{label}-negated"), value)?);
+        }
+        for (row, value) in rows.iter_mut().zip(&negated) {
+            row.2 = value;
+        }
         rows.reverse();
         let first = c.last("first", &fallback, &rows)?;
         c.signal_out("value-out", "value", &result.out)?;
@@ -400,7 +408,7 @@ fn last_uses_source_order_not_value_or_label_order() {
             let sense = rt.sense_id(label).unwrap();
             let active = mask & (1 << i) != 0;
             if active {
-                first.get_or_insert(*value);
+                first.get_or_insert(-*value);
                 last = Some((*value, i as i32));
             }
             rt.port_writer()
@@ -445,6 +453,42 @@ fn last_uses_source_order_not_value_or_label_order() {
         rt.get_port_checked(output, wyrd::PortSlot::new(0)),
         Ok(ZERO)
     );
+}
+
+#[test]
+fn last_reads_threshold_crossings_from_the_current_pass() {
+    let weave = Weave::compose("crossings", |c| {
+        let level = c.count_input("level")?;
+        let edge = c.threshold("edge", &level, from_count(2), ZERO, false)?;
+        let up = c.bool_input("up")?;
+        let down = c.bool_input("down")?;
+        let mute = c.bool_input("mute")?;
+        let off = c.bool_constant("off", false)?;
+        let notify = c.last(
+            "notify",
+            &off,
+            &[
+                ("rise", &up, &edge.crossed_up),
+                ("fall", &down, &edge.crossed_down),
+                ("silent", &mute, &off),
+            ],
+        )?;
+        c.signal_out("notify-out", "notify", &notify.out)
+    })
+    .unwrap();
+    let mut rt = Runtime::bind(weave, BindOpts::default()).unwrap();
+    for (tick, (level, down, expected)) in [(2, ZERO, true), (2, ZERO, false), (1, ONE, true)]
+        .into_iter()
+        .enumerate()
+    {
+        rt.begin_frame(HostTime { tick: tick as u64 });
+        for (name, value) in [("level", from_count(level)), ("up", ONE), ("down", down)] {
+            let id = rt.sense_id(name).unwrap();
+            rt.port_writer().set_sense(id, value).unwrap();
+        }
+        rt.loom();
+        assert_eq!(signal_out_truthy(&rt, "notify"), expected, "tick {tick}");
+    }
 }
 
 #[test]

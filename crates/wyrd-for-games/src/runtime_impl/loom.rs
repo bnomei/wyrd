@@ -1,22 +1,27 @@
 //! Execute a bound graph's scheduled runs for one deterministic settle.
 //!
-//! Loom seeds `SignalIn` and `OnStart` once per pass. Choosing a row never
-//! skips the stateful knots that feed other rows. Only pure operations can
-//! be deferred for port reconstruction.
+//! A regular loom copies stored senses by slot. A named `eval` copies the
+//! complete sense row at once. Both paths settle state once, even for
+//! losing choice rows, then collect commands and signals in their respective
+//! topological orders. Only pure intermediates can wait for port inspection.
 
-#[cfg(any(test, feature = "signal-f32"))]
+#[cfg(test)]
 use crate::foundation::SignalDomain;
 use crate::foundation::{from_bool, is_truthy, signal_ops, FlagPriority, Signal, ONE, ZERO};
 
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::runtime_impl::bind::{CompiledPlan, KnotState, Runtime};
+#[cfg(feature = "declarations")]
+use crate::runtime_impl::bind::MAX_PORTS;
+use crate::runtime_impl::bind::{KnotState, Runtime};
 use crate::runtime_impl::choice::WORD_BITS;
 use crate::runtime_impl::handles::{CmdId, HostPathId};
-use crate::runtime_impl::kind_tag::{KindTag, RunKind};
+use crate::runtime_impl::kind_tag::{DigitizePlan, KindTag, MapPlan, RunKind};
 use crate::runtime_impl::outbox::{Emit, SignalOutSample};
-use crate::runtime_impl::schedule::{Run, ScanStep, Schedule, Step, LANES};
+use crate::runtime_impl::schedule::{Run, Schedule, Step, LANES};
+#[cfg(feature = "declarations")]
+use crate::runtime_impl::{error::HandleError, outbox::PortWriter};
 
 impl Runtime {
     /// Advance knot state once and append the resulting signals and commands to the outbox.
@@ -29,58 +34,166 @@ impl Runtime {
     /// Bind reserves outbox space for one pass. Accumulating multiple passes in a
     /// single frame can grow the buffers.
     pub fn loom(&mut self) {
-        let mut state = LoomState {
-            owner: self.owner,
-            sense_values: &self.sense_values,
-            values: &mut self.values,
-            knots: &mut self.knots,
-            delay_buf: &mut self.delay_buf,
-            out_signals: &mut self.out_signals,
-            out_emits: &mut self.out_emits,
-            dropped_emits: &mut self.dropped_emits,
-            rng: &mut self.rng,
-        };
-        state.settle(&self.plan);
+        let schedule = &self.plan.schedule;
+        // Copy as wide as the choice scans read. A narrower store would delay a
+        // wider load of the same slots.
+        for &(kid, slot) in &schedule.sense_groups {
+            let (kid, slot) = (usize::from(kid), slot as usize);
+            self.values[slot..slot + LANES].copy_from_slice(&self.sense_values[kid..kid + LANES]);
+        }
+        for &(kid, slot) in &schedule.senses {
+            self.values[slot as usize] = self.sense_values[usize::from(kid)];
+        }
+        self.settle();
+    }
+
+    /// Settle all other knots from sense values already in their slots.
+    fn settle(&mut self) {
+        let schedule = &self.plan.schedule;
+        if schedule.pure {
+            let runs = &schedule.runs[..schedule.loom_runs];
+            settle_pure(&mut self.values, schedule, runs);
+        } else {
+            self.settle_stateful();
+        }
+        let schedule = &self.plan.schedule;
+        // SignalOut has no readers or edge history, so sampling its settled
+        // inputs here is sufficient.
+        let samples = schedule
+            .signal_outs
+            .iter()
+            .map(|&(slot, path)| SignalOutSample {
+                path: HostPathId::new(self.owner, path),
+                value: self.values[slot as usize],
+            });
+        self.out_signals.extend(samples);
         self.ports_written = false;
         // Restore accepts checkpoints only from a settled frame (phase 2).
         self.phase = 2;
+    }
+
+    /// Settle a graph with state or commands.
+    #[inline]
+    fn settle_stateful(&mut self) {
+        let mut state = LoomState {
+            values: &mut self.values,
+            knots: &mut self.knots,
+            delay_buf: &mut self.delay_buf,
+            rng: &mut self.rng,
+        };
+        state.settle(&self.plan.schedule);
+        if !self.plan.schedule.emits.is_empty() {
+            self.emit();
+        }
+    }
+
+    /// Append a command for every enabled trigger that rises. Disabled and over-cap
+    /// triggers still consume the edge. Out of line, so that graphs without
+    /// commands pay for one test only.
+    #[inline(never)]
+    fn emit(&mut self) {
+        for emit in &self.plan.schedule.emits {
+            let trigger = self.values[emit.trigger as usize];
+            let state = &mut self.knots[usize::from(emit.kid)];
+            let prev = core::mem::replace(&mut state.prev_in, trigger);
+            let enable = is_truthy(self.values[emit.enable as usize]);
+            if !is_truthy(prev) & is_truthy(trigger) & enable {
+                push_emit(
+                    &mut self.out_emits,
+                    &mut self.dropped_emits,
+                    self.plan.max_emits_per_tick,
+                    CmdId::new(self.owner, emit.cmd),
+                    self.values[emit.payload as usize],
+                );
+            }
+        }
+    }
+}
+
+/// Evaluate a named weave from one complete sample of its `S` senses.
+///
+/// The declaration compiler caches `O` output slots for immediate reads after
+/// settling. Persistent bindings use [`Runtime::signal_input`] instead because
+/// a restored checkpoint can supply port values without running the graph.
+#[cfg(feature = "declarations")]
+pub struct Evaluation<const S: usize, const O: usize> {
+    owner: usize,
+    slots: [u32; O],
+}
+
+#[cfg(feature = "declarations")]
+impl<const S: usize, const O: usize> Evaluation<S, O> {
+    /// Look up the `SignalOut` knots by name, once per runtime.
+    ///
+    /// The leading row must cover every sense and no other knot. This gives
+    /// sense `i` value slot `i + 1`. Reject a mismatched row or a non-output
+    /// endpoint here, before a caller can use the cached slots.
+    pub fn resolve(rt: &Runtime, outputs: [&str; O]) -> Result<Self, crate::RecipeResolveError> {
+        let senses = &rt.plan.sense_domains;
+        if S > senses.len()
+            || senses
+                .iter()
+                .enumerate()
+                .any(|(i, d)| d.is_some() != (i < S))
+        {
+            return Err(crate::RecipeResolveError::Invalid {
+                endpoint: crate::RecipeEndpoint::SignalIn,
+                name: "senses".into(),
+                reason: "expected all senses in the leading sample row",
+            });
+        }
+        let mut slots = [0; O];
+        for (slot, name) in slots.iter_mut().zip(outputs) {
+            let index = usize::from(rt.required_knot(name)?.index);
+            if rt.plan.knots[index].path.is_none() {
+                return Err(crate::RecipeResolveError::Invalid {
+                    endpoint: crate::RecipeEndpoint::SignalOut,
+                    name: name.into(),
+                    reason: "the knot is not a SignalOut",
+                });
+            }
+            *slot = rt.plan.schedule.port_slots[index * MAX_PORTS];
+        }
+        Ok(Self {
+            owner: rt.owner,
+            slots,
+        })
+    }
+
+    /// Settle once after a successful sample. On error, keep the accepted
+    /// prefix of the sample without changing the last settled ports.
+    #[inline]
+    pub fn run(
+        &self,
+        rt: &mut Runtime,
+        sample: impl FnOnce(&mut PortWriter<'_>) -> Result<(), HandleError>,
+    ) -> Result<[Signal; O], HandleError> {
+        if self.owner != rt.owner {
+            return Err(HandleError::ForeignRuntime { handle: "knot" });
+        }
+        // A rejected field leaves earlier writes in the stored senses. Only
+        // a complete sample replaces the settled slots, in one contiguous copy.
+        sample(&mut rt.port_writer())?;
+        rt.values[1..][..S].copy_from_slice(&rt.sense_values[..S]);
+        rt.settle();
+        Ok(self.slots.map(|slot| rt.values[slot as usize]))
     }
 }
 
 /// Disjoint execution borrows keep immutable table access independent of writes.
 /// This view owns no storage and never clones the plan's Arc.
 struct LoomState<'a> {
-    owner: usize,
-    sense_values: &'a [Signal],
     values: &'a mut [Signal],
     knots: &'a mut [KnotState],
     delay_buf: &'a mut [Signal],
-    out_signals: &'a mut Vec<SignalOutSample>,
-    out_emits: &'a mut Vec<Emit>,
-    dropped_emits: &'a mut usize,
     rng: &'a mut u64,
 }
 
 impl LoomState<'_> {
-    // `loom` is its only production caller. Without LTO the two can land in separate codegen
-    // units, and every state access then goes through `LoomState` in memory.
+    // `Runtime::settle_stateful` is its only production caller. Without LTO the two can land in
+    // separate codegen units, and every state access then goes through `LoomState` in memory.
     #[inline]
-    fn settle(&mut self, plan: &CompiledPlan) {
-        let schedule = &plan.schedule;
-        // Sense storage follows knot IDs, but the destination slots are dense.
-        // Only the prefix of full, consecutive groups supports block copies.
-        let grouped = schedule.sense_blocks * LANES;
-        let (groups, singles) = schedule.sense_ins.split_at(grouped);
-        let (blocks, slots) = self.values[1..].split_at_mut(grouped);
-        for (block, group) in blocks
-            .chunks_exact_mut(LANES)
-            .zip(groups.chunks_exact(LANES))
-        {
-            block.copy_from_slice(&self.sense_values[usize::from(group[0])..][..LANES]);
-        }
-        for (slot, &kid) in slots.iter_mut().zip(singles) {
-            *slot = self.sense_values[usize::from(kid)];
-        }
+    fn settle(&mut self, schedule: &Schedule) {
         for &(kid, slot) in &schedule.on_starts {
             let done = core::mem::replace(&mut self.knots[usize::from(kid)].on_start_done, true);
             self.values[slot as usize] = from_bool(!done);
@@ -90,29 +203,19 @@ impl LoomState<'_> {
         while let Some((run, rest)) = runs.split_first() {
             if run.kind == RunKind::Steps {
                 for step in &schedule.steps[run.start as usize..][..run.len as usize] {
-                    self.settle_step(plan, step);
+                    self.settle_step(step);
                 }
                 runs = rest;
             } else {
                 runs = settle_pure(self.values, schedule, runs);
             }
         }
-        // Commands already occupy their own list. SignalOut has no readers
-        // or edge history, so sampling its settled inputs here is sufficient.
-        let samples = schedule
-            .signal_outs
-            .iter()
-            .map(|&(slot, path)| SignalOutSample {
-                path: HostPathId::new(self.owner, path),
-                value: self.values[slot as usize],
-            });
-        self.out_signals.extend(samples);
     }
 
     /// Settle one knot outside a pure run. Unwired inputs read slot zero, so
     /// tags record the optional wiring that must not look like a zero.
     #[inline]
-    fn settle_step(&mut self, plan: &CompiledPlan, step: &Step) {
+    fn settle_step(&mut self, step: &Step) {
         let state = &mut self.knots[usize::from(step.kid)];
         let out = step.out as usize;
         let input = |values: &[Signal], port: usize| values[step.sources[port] as usize];
@@ -216,62 +319,6 @@ impl LoomState<'_> {
                 };
                 core::mem::replace(&mut self.delay_buf[index], in0)
             }
-            KindTag::Map {
-                #[cfg(feature = "signal-f32")]
-                domain,
-                #[cfg(feature = "signal-f32")]
-                degenerate,
-                #[cfg(feature = "signal-f32")]
-                in_min,
-                #[cfg(feature = "signal-f32")]
-                out_min,
-                #[cfg(feature = "signal-f32")]
-                inv_in_span,
-                #[cfg(feature = "signal-f32")]
-                out_span,
-                #[cfg(feature = "signal-i32")]
-                plan,
-            } => {
-                #[cfg(feature = "signal-f32")]
-                let o = map_linear_fast(
-                    in0,
-                    domain,
-                    degenerate,
-                    in_min,
-                    out_min,
-                    inv_in_span,
-                    out_span,
-                );
-                #[cfg(feature = "signal-i32")]
-                let o = plan.map(in0);
-                o
-            }
-            KindTag::Digitize {
-                #[cfg(feature = "signal-f32")]
-                domain,
-                #[cfg(feature = "signal-f32")]
-                degenerate,
-                #[cfg(feature = "signal-f32")]
-                in_min,
-                #[cfg(feature = "signal-f32")]
-                out_min,
-                #[cfg(feature = "signal-f32")]
-                bin_scale,
-                #[cfg(feature = "signal-f32")]
-                out_scale,
-                #[cfg(feature = "signal-f32")]
-                last_f,
-                #[cfg(feature = "signal-i32")]
-                plan,
-            } => {
-                #[cfg(feature = "signal-f32")]
-                let o = digitize_fast(
-                    in0, domain, degenerate, in_min, out_min, bin_scale, out_scale, last_f,
-                );
-                #[cfg(feature = "signal-i32")]
-                let o = plan.digitize(in0);
-                o
-            }
             KindTag::Threshold {
                 high,
                 low,
@@ -332,21 +379,6 @@ impl LoomState<'_> {
                     from_bits(state.counter as u32)
                 }
             }
-            KindTag::EmitCommand { enable_wired } => {
-                let enable = !enable_wired || is_truthy(input(self.values, 1));
-                // Disabled and over-cap triggers still consume the rising edge.
-                let prev = core::mem::replace(&mut state.prev_in, in0);
-                if !is_truthy(prev) && is_truthy(in0) && enable {
-                    push_emit(
-                        self.out_emits,
-                        self.dropped_emits,
-                        plan.max_emits_per_tick,
-                        CmdId::new(self.owner, step.cmd),
-                        input(self.values, 2),
-                    );
-                }
-                return;
-            }
         };
     }
 }
@@ -360,18 +392,23 @@ pub(crate) fn settle_hidden(values: &mut [Signal], schedule: &Schedule) {
 
 /// Execute consecutive pure runs, returning the unprocessed slice starting
 /// at the next `Steps` run, if any.
-fn settle_pure<'a>(values: &mut [Signal], schedule: &Schedule, mut runs: &'a [Run]) -> &'a [Run] {
+fn settle_pure<'a>(values: &mut [Signal], schedule: &Schedule, runs: &'a [Run]) -> &'a [Run] {
     let values = Cell::from_mut(values).as_slice_of_cells();
-    while let Some((run, rest)) = runs.split_first() {
+    let operands = &schedule.operands[..];
+    let mut rest = runs.iter();
+    while let Some(run) = rest.next() {
         let sweep = Sweep {
             values,
-            sources: &schedule.sources,
+            operands,
             run,
         };
         match run.kind {
-            RunKind::Steps => break,
-            RunKind::Scan => sweep.scan(schedule),
-            RunKind::Pick => sweep.pick(schedule),
+            RunKind::Steps => return &runs[runs.len() - rest.len() - 1..],
+            RunKind::Scan => sweep.scan::<2>(&schedule.tables.masks),
+            RunKind::Table => sweep.scan::<3>(&schedule.tables.masks),
+            RunKind::Pick => sweep.pick(),
+            RunKind::Map => sweep.planned(&schedule.tables.maps, MapPlan::apply),
+            RunKind::Digitize => sweep.planned(&schedule.tables.digitizes, DigitizePlan::apply),
             RunKind::Eq => sweep.each(|[a, b]| from_bool(a == b)),
             RunKind::Ne => sweep.each(|[a, b]| from_bool(a != b)),
             RunKind::Lt => sweep.each(|[a, b]| from_bool(a < b)),
@@ -422,82 +459,107 @@ fn settle_pure<'a>(values: &mut [Signal], schedule: &Schedule, mut runs: &'a [Ru
             RunKind::CountToLevel => sweep.each(|[a]| count_to_level(a)),
             RunKind::Identity => sweep.each(|[a]| a),
         }
-        runs = rest;
     }
-    runs
+    &[]
 }
 
 struct Sweep<'a> {
     /// Cells let a later operation read an earlier output in the same run.
     values: &'a [Cell<Signal>],
-    sources: &'a [u32],
+    operands: &'a [u32],
     run: &'a Run,
 }
 
-impl Sweep<'_> {
+impl<'a> Sweep<'a> {
+    #[inline(always)]
+    fn outputs(&self, count: usize) -> &'a [Cell<Signal>] {
+        let first = self.run.out as usize;
+        &self.values[first..first + count]
+    }
+
     #[inline(always)]
     fn each<const N: usize>(&self, op: impl Fn([Signal; N]) -> Signal) {
-        let len = self.run.len as usize;
-        let outputs = &self.values[self.run.out as usize..][..len];
-        let sources = &self.sources[self.run.start as usize..][..len * N];
-        for (output, sources) in outputs.iter().zip(sources.chunks_exact(N)) {
+        let (first, len) = (self.run.start as usize, self.run.len as usize);
+        let sources = self.operands[first..first + len * N].chunks_exact(N);
+        for (output, sources) in self.outputs(len).iter().zip(sources) {
             let sources: &[u32; N] = sources.try_into().expect("chunks hold N slots");
             output.set(op(sources.map(|slot| self.values[slot as usize].get())));
         }
     }
 
-    fn scan(&self, schedule: &Schedule) {
-        let outputs = &self.values[self.run.out as usize..][..self.run.len as usize * 2];
-        let scans = &schedule.choices.scans[self.run.start as usize..];
-        for (outputs, scan) in outputs.chunks_exact(2).zip(scans) {
-            let row = self.first_row(schedule, scan);
+    /// Like [`Self::each`] with one input, and a plan for each operation.
+    #[inline(always)]
+    fn planned<P: Copy>(&self, table: &[(u32, P)], apply: impl Fn(P, Signal) -> Signal) {
+        let (first, len) = (self.run.start as usize, self.run.len as usize);
+        for (output, &(source, plan)) in self.outputs(len).iter().zip(&table[first..first + len]) {
+            output.set(apply(plan, self.values[source as usize].get()));
+        }
+    }
+
+    /// Scan for the winning rows, and copy their values with a third output.
+    #[inline(always)]
+    fn scan<const OUTPUTS: usize>(&self, masks: &[[u32; LANES]]) {
+        let mut operands = &self.operands[self.run.start as usize..];
+        let outputs = self.outputs(self.run.len as usize * OUTPUTS);
+        for outputs in outputs.chunks_exact(OUTPUTS) {
+            let ([rows, blocks, first_mask], rest) = header(operands);
+            let (blocks, rest) = rest.split_at(blocks as usize);
+            operands = rest;
+            let row = self.first_row(rows, blocks, &masks[first_mask as usize..]);
             // The row is a private index, never a numeric signal. Picks read
             // its bits directly; only the separate match bit can reach a port.
             outputs[0].set(from_bits(row));
-            outputs[1].set(from_bool(row != scan.rows));
+            outputs[1].set(from_bool(row != rows));
+            if OUTPUTS == 3 {
+                let (sources, rest) = operands.split_at(rows as usize + 1);
+                operands = rest;
+                outputs[2].set(self.values[sources[row as usize] as usize].get());
+            }
         }
     }
 
-    /// Return the lowest surviving row index. The unconditional fallback bit
-    /// guarantees a nonempty word before the scan can reach padding.
-    #[inline]
-    fn first_row(&self, schedule: &Schedule, scan: &ScanStep) -> u32 {
-        let blocks = &self.sources[scan.blocks as usize..][..scan.block_count as usize];
-        let mut masks = &schedule.choices.masks[scan.masks as usize..];
+    /// Return the lowest surviving row index, or `count` when every row fails.
+    #[inline(always)]
+    fn first_row(&self, count: u32, blocks: &[u32], mut masks: &[[u32; LANES]]) -> u32 {
         let mut first = 0;
         loop {
-            let mut rows = [u32::MAX; LANES];
-            // Sign-extend the fact's bit at ONE's lowest set position (f32
-            // or Q16). True keeps all candidates; false eliminates the rows
-            // requiring this fact.
-            for (&block, without) in blocks.iter().zip(masks) {
-                let facts = &self.values[block as usize..][..LANES];
-                for ((rows, without), fact) in rows.iter_mut().zip(without).zip(facts) {
-                    let truth = (bit(fact.get()) << (31 - bit(ONE).trailing_zeros())) as i32 >> 31;
-                    *rows &= without | truth as u32;
+            let (word, rest) = masks.split_at(blocks.len());
+            let mut failed = [0; LANES];
+            // A false fact fails every row that requires it.
+            for (&block, required) in blocks.iter().zip(word) {
+                let facts = &self.values[block as usize..block as usize + LANES];
+                for ((failed, required), fact) in failed.iter_mut().zip(required).zip(facts) {
+                    *failed |= required & u32::from(fact.get() == ZERO).wrapping_neg();
                 }
             }
-            let rows = rows.into_iter().fold(u32::MAX, |all, rows| all & rows);
-            if rows != 0 {
-                return first + rows.trailing_zeros();
-            }
-            masks = &masks[blocks.len()..];
+            let rows = !failed.into_iter().fold(0, |all, failed| all | failed);
+            // An empty last word has as many trailing zeros as rows.
+            let row = first + rows.trailing_zeros();
             first += WORD_BITS as u32;
+            if rows != 0 || first >= count {
+                return row;
+            }
+            masks = rest;
         }
     }
 
-    fn pick(&self, schedule: &Schedule) {
-        let outputs = &self.values[self.run.out as usize..][..self.run.len as usize];
-        for (output, &start) in outputs
-            .iter()
-            .zip(&schedule.choices.picks[self.run.start as usize..])
-        {
-            let start = start as usize;
-            let row = bit(self.values[self.sources[start] as usize].get()) as usize;
-            let value = self.sources[start + 1 + row];
-            output.set(self.values[value as usize].get());
+    #[inline(always)]
+    fn pick(&self) {
+        let mut operands = &self.operands[self.run.start as usize..];
+        for output in self.outputs(self.run.len as usize) {
+            let ([row, rows], rest) = header(operands);
+            let (sources, rest) = rest.split_at(rows as usize);
+            operands = rest;
+            let row = bit(self.values[row as usize].get()) as usize;
+            output.set(self.values[sources[row] as usize].get());
         }
     }
+}
+
+#[inline(always)]
+fn header<const N: usize>(operands: &[u32]) -> ([u32; N], &[u32]) {
+    let (header, rest) = operands.split_at(N);
+    (header.try_into().expect("the slice has N operands"), rest)
 }
 
 #[inline]
@@ -564,7 +626,7 @@ pub(crate) fn push_emit(
 
 #[inline]
 #[cfg(feature = "signal-f32")]
-fn normalize_count(value: Signal) -> Signal {
+pub(crate) fn normalize_count(value: Signal) -> Signal {
     const MAX_COUNT: f32 = 2_147_483_520.0;
     if value.is_nan() {
         ZERO
@@ -721,29 +783,6 @@ fn count_to_level(value: Signal) -> Signal {
     }
 }
 
-#[cfg(feature = "signal-f32")]
-#[inline]
-fn map_linear_fast(
-    i: Signal,
-    domain: SignalDomain,
-    degenerate: bool,
-    in_min: Signal,
-    out_min: Signal,
-    inv_in_span: Signal,
-    out_span: Signal,
-) -> Signal {
-    if degenerate {
-        return out_min;
-    }
-    let t = ((i - in_min) * inv_in_span).clamp(0.0, 1.0);
-    let mapped = out_min + t * out_span;
-    if domain == SignalDomain::Count {
-        normalize_count(mapped)
-    } else {
-        mapped
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn map_linear_for_test(
     i: Signal,
@@ -764,81 +803,7 @@ pub(crate) fn map_linear_for_domain_test(
     out_min: Signal,
     out_max: Signal,
 ) -> Signal {
-    map_linear_from_tag_for_test(
-        KindTag::map_precomputed(domain, in_min, in_max, out_min, out_max),
-        i,
-        out_min,
-    )
-}
-
-#[cfg(test)]
-fn map_linear_from_tag_for_test(tag: KindTag, i: Signal, fallback_out_min: Signal) -> Signal {
-    match tag {
-        KindTag::Map {
-            #[cfg(feature = "signal-f32")]
-            domain,
-            #[cfg(feature = "signal-f32")]
-            degenerate,
-            #[cfg(feature = "signal-f32")]
-            in_min,
-            #[cfg(feature = "signal-f32")]
-            out_min,
-            #[cfg(feature = "signal-f32")]
-            inv_in_span,
-            #[cfg(feature = "signal-f32")]
-            out_span,
-            #[cfg(feature = "signal-i32")]
-            plan,
-        } => {
-            #[cfg(feature = "signal-f32")]
-            {
-                map_linear_fast(
-                    i,
-                    domain,
-                    degenerate,
-                    in_min,
-                    out_min,
-                    inv_in_span,
-                    out_span,
-                )
-            }
-            #[cfg(feature = "signal-i32")]
-            {
-                plan.map(i)
-            }
-        }
-        _ => fallback_out_min,
-    }
-}
-
-/// Quantize `i` into bins using bind-time scales (endpoints included).
-#[cfg(feature = "signal-f32")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn digitize_fast(
-    i: Signal,
-    domain: SignalDomain,
-    degenerate: bool,
-    in_min: Signal,
-    out_min: Signal,
-    bin_scale: Signal,
-    out_scale: Signal,
-    last_f: Signal,
-) -> Signal {
-    if degenerate {
-        return out_min;
-    }
-    let raw = (i - in_min) * bin_scale;
-    let bin = raw.max(0.0).min(last_f) as u32;
-    #[cfg(feature = "std")]
-    let mapped = { out_scale.mul_add(bin as f32, out_min) };
-    #[cfg(not(feature = "std"))]
-    let mapped = { out_scale * bin as f32 + out_min };
-    if domain == SignalDomain::Count {
-        normalize_count(mapped)
-    } else {
-        mapped
-    }
+    MapPlan::new(domain, in_min, in_max, out_min, out_max).apply(i)
 }
 
 #[cfg(test)]
@@ -871,65 +836,7 @@ pub(crate) fn digitize_for_domain_test(
     out_min: Signal,
     out_max: Signal,
 ) -> Signal {
-    digitize_from_tag_for_test(
-        KindTag::digitize_precomputed(domain, steps, in_min, in_max, out_min, out_max),
-        i,
-        out_min,
-    )
-}
-
-#[cfg(test)]
-fn digitize_from_tag_for_test(tag: KindTag, i: Signal, fallback_out_min: Signal) -> Signal {
-    match tag {
-        KindTag::Digitize {
-            #[cfg(feature = "signal-f32")]
-            domain,
-            #[cfg(feature = "signal-f32")]
-            degenerate,
-            #[cfg(feature = "signal-f32")]
-            in_min,
-            #[cfg(feature = "signal-f32")]
-            out_min,
-            #[cfg(feature = "signal-f32")]
-            bin_scale,
-            #[cfg(feature = "signal-f32")]
-            out_scale,
-            #[cfg(feature = "signal-f32")]
-            last_f,
-            #[cfg(feature = "signal-i32")]
-            plan,
-        } => {
-            #[cfg(feature = "signal-f32")]
-            {
-                digitize_fast(
-                    i, domain, degenerate, in_min, out_min, bin_scale, out_scale, last_f,
-                )
-            }
-            #[cfg(feature = "signal-i32")]
-            {
-                plan.digitize(i)
-            }
-        }
-        _ => fallback_out_min,
-    }
-}
-
-#[cfg(test)]
-mod test_helper_dispatch_tests {
-    use super::{digitize_from_tag_for_test, map_linear_from_tag_for_test, KindTag};
-    use crate::foundation::{from_count, ONE};
-
-    #[test]
-    fn nonmatching_precompute_tags_return_the_requested_fallback() {
-        assert_eq!(
-            map_linear_from_tag_for_test(KindTag::Change, ONE, from_count(7)),
-            from_count(7)
-        );
-        assert_eq!(
-            digitize_from_tag_for_test(KindTag::Change, ONE, from_count(9)),
-            from_count(9)
-        );
-    }
+    DigitizePlan::new(domain, steps, in_min, in_max, out_min, out_max).apply(i)
 }
 
 /// Map `u` into `[min_v, max_v]` (order-independent). i32 uses a wide product so
@@ -1340,7 +1247,7 @@ mod map_tests {
     use crate::foundation::{from_count, SignalDomain, ONE, ZERO};
 
     #[cfg(feature = "signal-i32")]
-    use crate::runtime_impl::kind_tag::{I32MapPlan, KindTag};
+    use crate::runtime_impl::kind_tag::MapPlan;
 
     #[test]
     fn map_precompute_endpoints_mid_and_degenerate() {
@@ -1449,38 +1356,17 @@ mod map_tests {
     }
 
     #[cfg(feature = "signal-i32")]
-    fn i32_map_plan(tag: KindTag) -> I32MapPlan {
-        match tag {
-            KindTag::Map { plan, .. } => plan,
-            _ => panic!("map precompute must return a Map tag"),
-        }
-    }
-
-    #[cfg(feature = "signal-i32")]
     #[test]
     fn map_i32_uses_specialized_bind_plans() {
         let plan = |in_min, in_max, out_min, out_max| {
-            i32_map_plan(KindTag::map_precomputed(
-                SignalDomain::Count,
-                in_min,
-                in_max,
-                out_min,
-                out_max,
-            ))
+            MapPlan::new(SignalDomain::Count, in_min, in_max, out_min, out_max)
         };
 
-        assert!(matches!(plan(3, 3, 7, 9), I32MapPlan::Constant { .. }));
-        assert!(matches!(plan(-8, 8, 5, 21), I32MapPlan::Unit { .. }));
-        assert!(matches!(plan(0, 8, 0, 16), I32MapPlan::Scale { .. }));
-        assert!(matches!(plan(0, 8, 0, 4), I32MapPlan::Shift { .. }));
-        assert!(matches!(plan(0, 10, 0, 3), I32MapPlan::Divide { .. }));
-    }
-
-    #[cfg(feature = "signal-i32")]
-    #[test]
-    #[should_panic(expected = "map precompute must return a Map tag")]
-    fn i32_map_plan_rejects_non_map_tags() {
-        let _ = i32_map_plan(KindTag::Change);
+        assert!(matches!(plan(3, 3, 7, 9), MapPlan::Constant { .. }));
+        assert!(matches!(plan(-8, 8, 5, 21), MapPlan::Unit { .. }));
+        assert!(matches!(plan(0, 8, 0, 16), MapPlan::Scale { .. }));
+        assert!(matches!(plan(0, 8, 0, 4), MapPlan::Shift { .. }));
+        assert!(matches!(plan(0, 10, 0, 3), MapPlan::Divide { .. }));
     }
 
     #[cfg(feature = "signal-i32")]

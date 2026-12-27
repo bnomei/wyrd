@@ -29,6 +29,24 @@ pub(crate) struct Scan {
     pub(crate) row: u32,
     /// `Or` outputs that can share the scan's match bit.
     pub(crate) matched: Vec<u32>,
+    /// Fuse the first pick into the scan only when every value, including
+    /// the fallback, is available before the first run (sense, constant or OnStart).
+    pub(crate) table: Option<(u32, Vec<u32>)>,
+}
+
+impl Scan {
+    pub(crate) fn kind(&self) -> RunKind {
+        match self.table {
+            Some(_) => RunKind::Table,
+            None => RunKind::Scan,
+        }
+    }
+
+    /// Everything the scan outputs besides its row.
+    pub(crate) fn results(&self) -> impl Iterator<Item = u32> + '_ {
+        let table = self.table.iter().map(|&(result, _)| result);
+        self.matched.iter().copied().chain(table)
+    }
 }
 
 /// How the schedule obtains an operation's result after choice lowering.
@@ -42,8 +60,9 @@ pub(crate) enum Role {
         scan: usize,
         values: Vec<u32>,
     },
-    /// Whether a conditional row won, regardless of its value.
-    Matched {
+    /// Take an output of `scan` itself: whether a conditional row won, or the
+    /// value of the row that did.
+    Scanned {
         scan: usize,
     },
 }
@@ -87,7 +106,7 @@ impl Lowering {
                 }
                 let (reads, facts) = match &lowering.roles[index] {
                     Role::Pick { scan, values } => (&values[..], &lowering.scans[*scan].facts[..]),
-                    Role::Matched { scan } => (&[][..], &lowering.scans[*scan].facts[..]),
+                    Role::Scanned { scan } => (&[][..], &lowering.scans[*scan].facts[..]),
                     _ => (item.inputs(), &[][..]),
                 };
                 for &value in reads.iter().chain(facts) {
@@ -113,11 +132,12 @@ impl Lowering {
             let row = (graph.producers.len() + scan) as u32;
             self.scans.push(graph.scan(conditions, row));
         }
-        let values = rows.iter().map(|row| row.1).chain([fallback]);
-        Some(Role::Pick {
-            scan,
-            values: values.collect(),
-        })
+        let values: Vec<u32> = rows.iter().map(|row| row.1).chain([fallback]).collect();
+        if known.is_none() && values.iter().all(|&value| graph.producer(value).is_none()) {
+            self.scans[scan].table = Some((value, values));
+            return Some(Role::Scanned { scan });
+        }
+        Some(Role::Pick { scan, values })
     }
 
     fn matched(&mut self, graph: &Graph, value: u32) -> Option<Role> {
@@ -125,11 +145,12 @@ impl Lowering {
         let mut scans = self.scans.iter();
         let scan = scans.position(|scan| graph.is_any(value, &scan.conditions))?;
         self.scans[scan].matched.push(value);
-        Some(Role::Matched { scan })
+        Some(Role::Scanned { scan })
     }
 }
 
-/// Operations by the first value they produce.
+/// Map every computed value to its producer. An unmapped value is ready at
+/// the start of the pass, so a scan can read it without waiting for a run.
 struct Graph<'a> {
     items: &'a [Item],
     producers: Vec<u32>,
@@ -141,7 +162,7 @@ impl<'a> Graph<'a> {
     fn new(items: &'a [Item], refs: usize) -> Self {
         let mut producers = alloc::vec![u32::MAX; refs];
         for (index, item) in items.iter().enumerate() {
-            producers[item.out as usize] = index as u32;
+            producers[item.outputs()].fill(index as u32);
         }
         let mut graph = Self {
             items,
@@ -165,7 +186,7 @@ impl<'a> Graph<'a> {
         let item = &self.items[self.producer(value)?];
         match item.operation {
             Operation::Pure(op, _) => Some((op, item.inputs())),
-            Operation::Step(_) | Operation::SignalOut => None,
+            _ => None,
         }
     }
 
@@ -292,6 +313,7 @@ impl<'a> Graph<'a> {
             needs,
             row,
             matched: Vec::new(),
+            table: None,
         }
     }
 }

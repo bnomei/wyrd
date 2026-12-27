@@ -31,6 +31,8 @@ pub use host::{
     append_commands, outbox_to_commands, tick_once, Host, HostCommand, NullHost, ScriptedHost,
 };
 #[cfg(feature = "declarations")]
+pub use loom::Evaluation;
+#[cfg(feature = "declarations")]
 pub use outbox::SenseBlock;
 pub use outbox::{Emit, Outbox, PortWriter, SignalOutSample};
 pub use recipe::{

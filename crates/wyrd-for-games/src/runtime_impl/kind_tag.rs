@@ -1,14 +1,16 @@
 //! Classify knots for scheduling and specialize arithmetic at bind time.
 //!
-//! Pure runs specialize by operation, gate width and numeric domain. Steps
-//! handle knot state, commands and arithmetic plans. `SignalOut` needs only
-//! a source slot and a path, so it bypasses step dispatch.
+//! Pure runs specialize by operation, gate width and numeric domain. `Map`
+//! and `Digitize` use per-knot plans within a run. Steps advance knot state;
+//! `SignalOut` and `EmitCommand` collect effects after those runs finish.
 
 #[cfg(feature = "signal-i32")]
 use crate::foundation::signal::div_u64;
 use crate::foundation::{
     CalcOp, CompareOp, FlagPriority, KnotKind, PortSlot, Signal, SignalDomain, TimerMode,
 };
+#[cfg(feature = "signal-f32")]
+use crate::runtime_impl::loom::normalize_count;
 
 /// Exact i32 affine-map execution plan built once at bind.
 ///
@@ -19,7 +21,7 @@ use crate::foundation::{
 /// output ranges.
 #[cfg(feature = "signal-i32")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum I32MapPlan {
+pub(crate) enum MapPlan {
     Constant {
         out_min: Signal,
     },
@@ -55,8 +57,14 @@ pub(crate) enum I32MapPlan {
 }
 
 #[cfg(feature = "signal-i32")]
-impl I32MapPlan {
-    fn from_ranges(in_min: Signal, in_max: Signal, out_min: Signal, out_max: Signal) -> Self {
+impl MapPlan {
+    pub(crate) fn new(
+        _domain: SignalDomain,
+        in_min: Signal,
+        in_max: Signal,
+        out_min: Signal,
+        out_max: Signal,
+    ) -> Self {
         let den = in_max.abs_diff(in_min);
         let span = out_max.abs_diff(out_min);
         if den == 0 || span == 0 {
@@ -107,7 +115,7 @@ impl I32MapPlan {
     }
 
     #[inline]
-    pub(crate) fn map(self, input: Signal) -> Signal {
+    pub(crate) fn apply(self, input: Signal) -> Signal {
         match self {
             Self::Constant { out_min } => out_min,
             Self::Unit {
@@ -166,7 +174,7 @@ impl I32MapPlan {
 /// to a single point so the endpoint checks bypass both divisions.
 #[cfg(feature = "signal-i32")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct I32DigitizePlan {
+pub(crate) struct DigitizePlan {
     in_min: Signal,
     in_max: Signal,
     out_min: Signal,
@@ -175,9 +183,31 @@ pub(crate) struct I32DigitizePlan {
 }
 
 #[cfg(feature = "signal-i32")]
-impl I32DigitizePlan {
+impl DigitizePlan {
+    pub(crate) fn new(
+        _domain: SignalDomain,
+        steps: u16,
+        in_min: Signal,
+        in_max: Signal,
+        out_min: Signal,
+        out_max: Signal,
+    ) -> Self {
+        let (in_max, out_max) = if steps <= 1 || in_min == in_max {
+            (in_min, out_min)
+        } else {
+            (in_max, out_max)
+        };
+        Self {
+            in_min,
+            in_max,
+            out_min,
+            out_max,
+            steps,
+        }
+    }
+
     #[inline]
-    pub(crate) fn digitize(self, input: Signal) -> Signal {
+    pub(crate) fn apply(self, input: Signal) -> Signal {
         if input <= self.in_min {
             return self.out_min;
         }
@@ -191,6 +221,121 @@ impl I32DigitizePlan {
         let span = u64::from(self.out_max.abs_diff(self.out_min));
         let offset = div_u64(bin * span, steps - 1) as u32;
         offset_from(self.out_min, offset, self.out_max < self.out_min)
+    }
+}
+
+/// Linear map with the reciprocal of its input span, prepared at bind.
+#[cfg(feature = "signal-f32")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MapPlan {
+    count: bool,
+    /// No input span, so the output is always `out_min`.
+    degenerate: bool,
+    in_min: Signal,
+    out_min: Signal,
+    /// `1 / (in_max - in_min)`.
+    inv_in_span: Signal,
+    /// `out_max - out_min`.
+    out_span: Signal,
+}
+
+#[cfg(feature = "signal-f32")]
+impl MapPlan {
+    pub(crate) fn new(
+        domain: SignalDomain,
+        in_min: Signal,
+        in_max: Signal,
+        out_min: Signal,
+        out_max: Signal,
+    ) -> Self {
+        let span_in = in_max - in_min;
+        let degenerate = libm::fabsf(span_in) < f32::EPSILON;
+        Self {
+            count: domain == SignalDomain::Count,
+            degenerate,
+            in_min,
+            out_min,
+            inv_in_span: if degenerate { 0.0 } else { 1.0 / span_in },
+            out_span: out_max - out_min,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(self, input: Signal) -> Signal {
+        if self.degenerate {
+            return self.out_min;
+        }
+        let t = ((input - self.in_min) * self.inv_in_span).clamp(0.0, 1.0);
+        let mapped = self.out_min + t * self.out_span;
+        if self.count {
+            normalize_count(mapped)
+        } else {
+            mapped
+        }
+    }
+}
+
+/// Quantizer into bins, endpoints included, with scales prepared at bind.
+#[cfg(feature = "signal-f32")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DigitizePlan {
+    count: bool,
+    /// At most one step or no input span, so the output is always `out_min`.
+    degenerate: bool,
+    in_min: Signal,
+    out_min: Signal,
+    /// `steps / (in_max - in_min)` for the bin index.
+    bin_scale: Signal,
+    /// `(out_max - out_min) / (steps - 1)`.
+    out_scale: Signal,
+    last_bin: Signal,
+}
+
+#[cfg(feature = "signal-f32")]
+impl DigitizePlan {
+    pub(crate) fn new(
+        domain: SignalDomain,
+        steps: u16,
+        in_min: Signal,
+        in_max: Signal,
+        out_min: Signal,
+        out_max: Signal,
+    ) -> Self {
+        let span_in = in_max - in_min;
+        let degenerate = steps <= 1 || libm::fabsf(span_in) < f32::EPSILON;
+        let last_bin = f32::from(steps.max(1) - 1);
+        let (bin_scale, out_scale) = if degenerate {
+            (0.0, 0.0)
+        } else {
+            (f32::from(steps) / span_in, (out_max - out_min) / last_bin)
+        };
+        Self {
+            count: domain == SignalDomain::Count,
+            degenerate,
+            in_min,
+            out_min,
+            bin_scale,
+            out_scale,
+            last_bin,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(self, input: Signal) -> Signal {
+        if self.degenerate {
+            return self.out_min;
+        }
+        let raw = (input - self.in_min) * self.bin_scale;
+        let bin = raw.max(0.0).min(self.last_bin) as u32;
+        #[cfg(feature = "std")]
+        let mapped = self.out_scale.mul_add(bin as f32, self.out_min);
+        #[cfg(not(feature = "std"))]
+        let mapped = self.out_scale * bin as f32 + self.out_min;
+        if self.count {
+            normalize_count(mapped)
+        } else {
+            mapped
+        }
     }
 }
 
@@ -267,15 +412,21 @@ pub(crate) enum RunKind {
     Identity,
     /// Produce a private row index and a Boolean match bit for a choice.
     Scan,
+    /// Find the winning row of a choice and copy its value.
+    Table,
     /// Copy the value of a scan's winning row.
     Pick,
-    /// Knots with state, effects or a bind-time plan.
+    /// One input through a [`MapPlan`].
+    Map,
+    /// One input through a [`DigitizePlan`].
+    Digitize,
+    /// Knots with state.
     Steps,
 }
 
 impl RunKind {
     /// Source slots per [`Operation::Pure`], including parameter constants.
-    /// Scans, picks and steps use their own tables instead of this stride.
+    /// Choice records, numeric plans and stateful steps have their own layouts.
     pub(crate) fn width(self) -> usize {
         match self {
             Self::And4 | Self::Or4 => 4,
@@ -302,9 +453,16 @@ impl RunKind {
 pub(crate) enum Operation {
     /// Parameter constants occupy source slots after the first input.
     Pure(RunKind, [Option<Signal>; 2]),
+    Map(MapPlan),
+    Digitize(DigitizePlan),
     Step(KindTag),
     /// Sample its input after the last loom run, without waiting for deferred ports.
     SignalOut,
+    /// Appends a command when its trigger rises, once everything else has
+    /// settled. An unwired enable means always enabled, though its port holds zero.
+    EmitCommand {
+        enable_wired: bool,
+    },
 }
 
 impl Operation {
@@ -394,9 +552,7 @@ impl Operation {
                 out_min,
                 out_max,
                 ..
-            } => Self::Step(KindTag::map_precomputed(
-                *domain, *in_min, *in_max, *out_min, *out_max,
-            )),
+            } => Self::Map(MapPlan::new(*domain, *in_min, *in_max, *out_min, *out_max)),
             KnotKind::Digitize {
                 domain,
                 steps,
@@ -405,7 +561,7 @@ impl Operation {
                 out_min,
                 out_max,
                 ..
-            } => Self::Step(KindTag::digitize_precomputed(
+            } => Self::Digitize(DigitizePlan::new(
                 *domain, *steps, *in_min, *in_max, *out_min, *out_max,
             )),
             KnotKind::Threshold {
@@ -434,9 +590,9 @@ impl Operation {
                 }),
             },
             KnotKind::SignalOut { .. } => Self::SignalOut,
-            KnotKind::EmitCommand { .. } => Self::Step(KindTag::EmitCommand {
+            KnotKind::EmitCommand { .. } => Self::EmitCommand {
                 enable_wired: wired(1),
-            }),
+            },
         })
     }
 
@@ -453,7 +609,7 @@ impl Operation {
     }
 }
 
-/// Dispatch tag for a knot with state, effects or a bind-time arithmetic plan.
+/// Dispatch tag for a knot with state.
 ///
 /// `repr(u8)` gives the dispatch loop a dedicated discriminant byte rather
 /// than requiring it to decode a variant from a payload field.
@@ -477,52 +633,11 @@ pub(crate) enum KindTag {
         ticks: u16,
         offset: u16,
     },
-    /// Linear map with bind-time arithmetic plan.
-    Map {
-        #[cfg(feature = "signal-f32")]
-        domain: SignalDomain,
-        #[cfg(feature = "signal-f32")]
-        degenerate: bool,
-        #[cfg(feature = "signal-f32")]
-        in_min: Signal,
-        #[cfg(feature = "signal-f32")]
-        out_min: Signal,
-        #[cfg(feature = "signal-f32")]
-        /// `1/(in_max-in_min)` for the float path.
-        inv_in_span: Signal,
-        #[cfg(feature = "signal-f32")]
-        /// `out_max-out_min` for the float path.
-        out_span: Signal,
-        #[cfg(feature = "signal-i32")]
-        plan: I32MapPlan,
-    },
-    /// Float quantization uses precomputed scales; integer bins use exact ratios.
-    Digitize {
-        #[cfg(feature = "signal-f32")]
-        domain: SignalDomain,
-        #[cfg(feature = "signal-f32")]
-        /// A single bin or a sub-epsilon input span always yields `out_min`.
-        degenerate: bool,
-        #[cfg(feature = "signal-f32")]
-        in_min: Signal,
-        #[cfg(feature = "signal-f32")]
-        out_min: Signal,
-        #[cfg(feature = "signal-f32")]
-        /// `steps/(in_max-in_min)` for the bin index.
-        bin_scale: Signal,
-        #[cfg(feature = "signal-f32")]
-        /// `(out_max-out_min)/(steps-1)`.
-        out_scale: Signal,
-        #[cfg(feature = "signal-f32")]
-        /// Highest bin.
-        last_f: Signal,
-        #[cfg(feature = "signal-i32")]
-        plan: I32DigitizePlan,
-    },
     Threshold {
+        // `repr(u8)` keeps the declared order. This one shares the tag's word.
+        use_hysteresis: bool,
         high: Signal,
         low: Signal,
-        use_hysteresis: bool,
     },
     RandomLevel {
         require_gate: bool,
@@ -536,10 +651,6 @@ pub(crate) enum KindTag {
     },
     FallingToZero,
     Change,
-    /// An unwired enable means always enabled, even though its port holds zero.
-    EmitCommand {
-        enable_wired: bool,
-    },
 }
 
 impl KindTag {
@@ -547,91 +658,7 @@ impl KindTag {
     pub(crate) fn outputs(self) -> usize {
         match self {
             KindTag::Threshold { .. } => 3,
-            KindTag::EmitCommand { .. } => 0,
             _ => 1,
-        }
-    }
-
-    pub(crate) fn map_precomputed(
-        domain: SignalDomain,
-        in_min: Signal,
-        in_max: Signal,
-        out_min: Signal,
-        out_max: Signal,
-    ) -> Self {
-        #[cfg(feature = "signal-f32")]
-        {
-            let span_in = in_max - in_min;
-            let degenerate = libm::fabsf(span_in) < f32::EPSILON;
-            KindTag::Map {
-                domain,
-                degenerate,
-                in_min,
-                out_min,
-                inv_in_span: if degenerate { 0.0 } else { 1.0 / span_in },
-                out_span: out_max - out_min,
-            }
-        }
-        #[cfg(feature = "signal-i32")]
-        {
-            let _ = domain;
-            KindTag::Map {
-                plan: I32MapPlan::from_ranges(in_min, in_max, out_min, out_max),
-            }
-        }
-    }
-
-    pub(crate) fn digitize_precomputed(
-        domain: SignalDomain,
-        steps: u16,
-        in_min: Signal,
-        in_max: Signal,
-        out_min: Signal,
-        out_max: Signal,
-    ) -> Self {
-        #[cfg(feature = "signal-f32")]
-        {
-            let steps = steps.max(1);
-            let last = steps.saturating_sub(1);
-            let span_in = in_max - in_min;
-            let degenerate = steps <= 1 || libm::fabsf(span_in) < f32::EPSILON;
-            let bin_scale = if degenerate {
-                0.0
-            } else {
-                (steps as f32) / span_in
-            };
-            let out_scale = if degenerate || last == 0 {
-                0.0
-            } else {
-                (out_max - out_min) / (last as f32)
-            };
-            KindTag::Digitize {
-                domain,
-                degenerate,
-                in_min,
-                out_min,
-                bin_scale,
-                out_scale,
-                last_f: last as f32,
-            }
-        }
-        #[cfg(feature = "signal-i32")]
-        {
-            let _ = domain;
-            let (in_max, out_max) = if steps <= 1 || in_min == in_max {
-                (in_min, out_min)
-            } else {
-                (in_max, out_max)
-            };
-            KindTag::Digitize {
-                plan: I32DigitizePlan {
-                    in_min,
-                    in_max,
-                    out_min,
-                    out_max,
-                    steps,
-                },
-            }
         }
     }
 }
