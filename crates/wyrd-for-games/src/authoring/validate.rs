@@ -920,7 +920,7 @@ fn budget_limit(
     Ok(())
 }
 
-fn delay_ticks(kind: &KnotKind) -> u16 {
+pub(crate) fn delay_ticks(kind: &KnotKind) -> u16 {
     match kind {
         KnotKind::Delay { ticks } => *ticks,
         _ => 0,

@@ -1,7 +1,7 @@
 //! Compile a validated [`Weave`] into a plan shared by independent [`Runtime`]s.
 //!
-//! Value slots follow the execution plan. Checkpoints keep port rows and
-//! delay rings in authored knot order, independent of run grouping.
+//! Value slots follow the execution plan. Serialized checkpoints keep port rows
+//! and delay rings in authored knot order, independent of run grouping.
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 
@@ -55,6 +55,29 @@ pub(crate) struct ResolvedKnot {
     pub(crate) kind: KnotKind,
     pub(crate) path: Option<u16>,
     pub(crate) cmd: Option<u16>,
+    /// Runtime index. Stateful knots precede stateless knots, in authored order within each group.
+    pub(crate) state: u16,
+    /// Offset of this delay's ring in the shared sample buffer.
+    pub(crate) ring: u16,
+}
+
+impl ResolvedKnot {
+    fn keeps_state(&self) -> bool {
+        matches!(
+            self.kind,
+            KnotKind::OnStart
+                | KnotKind::RisingFromZero
+                | KnotKind::FallingToZero
+                | KnotKind::Change
+                | KnotKind::Flag { .. }
+                | KnotKind::Counter
+                | KnotKind::Timer { .. }
+                | KnotKind::Delay { .. }
+                | KnotKind::Threshold { .. }
+                | KnotKind::Random { .. }
+                | KnotKind::EmitCommand { .. }
+        )
+    }
 }
 
 /// Compilation policy shared by every instance of a weave.
@@ -93,8 +116,13 @@ pub(crate) struct CompiledPlan {
     pub(crate) seed_mix: u64,
     pub(crate) state_fingerprint: u64,
     pub(crate) knots: Vec<ResolvedKnot>,
-    /// Author name → dense knot index, in deterministic name order.
-    pub(crate) name_to_id: BTreeMap<String, KnotId>,
+    /// Authored knot IDs indexed by runtime state slot.
+    pub(crate) stateful: Vec<KnotId>,
+    /// Identifies unused entries that must survive a checkpoint round trip.
+    pub(crate) stateless: Vec<u64>,
+    /// Check knot-specific bounds in authored order to report the first error.
+    pub(crate) limited: Vec<KnotId>,
+    pub(crate) names: Names,
     pub(crate) path_names: Vec<String>,
     pub(crate) cmd_names: Vec<String>,
     inbound_edge_count: usize,
@@ -105,32 +133,94 @@ pub(crate) struct CompiledPlan {
     pub(crate) sense_domains: Vec<Option<SignalDomain>>,
 }
 
+/// Pack one bit per authored knot, least significant bit first.
+pub(crate) fn knot_set(members: impl ExactSizeIterator<Item = bool>) -> Vec<u64> {
+    let mut set = alloc::vec![0; members.len().div_ceil(64)];
+    for (knot, member) in members.enumerate() {
+        set[knot / 64] |= u64::from(member) << (knot % 64);
+    }
+    set
+}
+
+/// Reports use lexical order; handle resolution uses the same names by hash.
+pub(crate) struct Names {
+    pub(crate) sorted: Vec<(String, KnotId)>,
+    /// One-based indices into `sorted`. A zero ends the probe for a missing name.
+    table: Vec<u16>,
+}
+
+impl Names {
+    fn new(mut sorted: Vec<(String, KnotId)>) -> Self {
+        sorted.sort_unstable();
+        let mut table = alloc::vec![0; (2 * sorted.len()).next_power_of_two()];
+        for (position, (name, _)) in (1..=u16::MAX).zip(&sorted) {
+            let mut at = Self::hash(name) & (table.len() - 1);
+            while table[at] != 0 {
+                at = (at + 1) & (table.len() - 1);
+            }
+            table[at] = position;
+        }
+        Self { sorted, table }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<KnotId> {
+        let mut at = Self::hash(name);
+        loop {
+            at &= self.table.len() - 1;
+            let position = usize::from(self.table[at]);
+            let (known, id) = self.sorted.get(position.wrapping_sub(1))?;
+            if known == name {
+                return Some(*id);
+            }
+            at += 1;
+        }
+    }
+
+    fn hash(name: &str) -> usize {
+        let mut hash = 0u64;
+        for chunk in name.as_bytes().chunks(8) {
+            let word = chunk
+                .iter()
+                .fold(0, |word, &byte| word << 8 | u64::from(byte));
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        (hash >> 32) as usize
+    }
+}
+
+/// Continuation state shared by the runtime and checkpoint representations.
+#[derive(Clone, Default)]
+pub(crate) struct State {
+    /// Held inputs by knot index. Writes do not change settled ports until loom.
+    pub(crate) sense_values: Vec<Signal>,
+    /// Settled outputs. A runtime adds scratch slots for deferred choice ports.
+    pub(crate) values: Vec<Signal>,
+    /// Rows indexed by `knot * MAX_PORTS + slot`. An empty buffer reads as zero.
+    pub(crate) port_vals: Vec<Signal>,
+    /// Use exact port rows until the next settle. A direct edit or restore
+    /// can give the two ends of a thread different values.
+    pub(crate) ports_written: bool,
+    /// Runtime slots omit stateless knots unless a restore must preserve their entries.
+    pub(crate) knots: Vec<KnotState>,
+    /// Decoded checkpoints index `knots` by authored ID instead of runtime slot.
+    pub(crate) authored: bool,
+    /// Contents of every delay ring. The plan holds the offsets and lengths.
+    pub(crate) delay_buf: Vec<Signal>,
+    pub(crate) tick: u64,
+    pub(crate) phase: u8,
+    /// Deterministic xorshift state for Random knots (never zero).
+    pub(crate) rng: u64,
+}
+
 /// One instance of a compiled weave. Sample senses through [`PortWriter`],
 /// settle with [`Self::loom`], then read [`Self::outbox`].
 pub struct Runtime {
     pub(crate) owner: usize,
     pub(crate) plan: Arc<CompiledPlan>,
-    /// Held inputs by knot index. Writes do not change settled ports until loom.
-    pub(crate) sense_values: Vec<Signal>,
-    /// Settled outputs followed by scratch slots for deferred choice ports.
-    pub(crate) values: Vec<Signal>,
-    /// Port rows indexed by `knot * MAX_PORTS + slot`. Current only while
-    /// `ports_written`; otherwise the schedule maps ports to `values`.
-    pub(crate) port_vals: Vec<Signal>,
-    /// State follows authored knot order, not step order.
-    pub(crate) knots: Vec<KnotState>,
-    /// Contents of every delay ring. The plan holds the offsets and lengths.
-    pub(crate) delay_buf: Vec<Signal>,
+    pub(crate) state: State,
     pub(crate) out_signals: Vec<SignalOutSample>,
     pub(crate) out_emits: Vec<Emit>,
     pub(crate) dropped_emits: usize,
-    pub(crate) tick: u64,
-    pub(crate) phase: u8,
-    /// Before the first settle, after restore, or after a direct port write,
-    /// reads must use the exact port rows. The next loom replaces this view.
-    pub(crate) ports_written: bool,
-    /// Deterministic xorshift state for Random knots (never zero).
-    pub(crate) rng: u64,
     /// Local copy so the const accessor need not dereference the shared plan.
     pub(crate) state_fingerprint: u64,
 }
@@ -321,7 +411,30 @@ impl CompiledWeave {
                 kind: k.kind,
                 path,
                 cmd,
+                state: 0,
+                ring: 0,
             });
+        }
+        let listed = |member: fn(&ResolvedKnot) -> bool| -> Vec<KnotId> {
+            let knots = knots.iter().zip((0..).map(KnotId::from_raw));
+            let members = knots.filter(|(knot, _)| member(knot));
+            members.map(|(_, id)| id).collect()
+        };
+        let stateful = listed(ResolvedKnot::keeps_state);
+        let limited = listed(|knot| {
+            matches!(
+                knot.kind,
+                KnotKind::SignalIn { .. }
+                    | KnotKind::Timer { .. }
+                    | KnotKind::Delay { .. }
+                    | KnotKind::Random { .. }
+            )
+        });
+        let mut next = [stateful.len() as u16, 0];
+        for knot in &mut knots {
+            let next = &mut next[usize::from(knot.keeps_state())];
+            knot.state = *next;
+            *next += 1;
         }
         // Move keys into their assigned slots without touching the preinterned prefix.
         path_names.reserve_exact(path_index.len());
@@ -363,10 +476,8 @@ impl CompiledWeave {
         let mut act_emits = 0usize;
         let mut delay_buffer_len = 0;
         // Ring starts follow knot order, which is the checkpoint layout of the delay buffer.
-        let mut delay_offsets: Vec<(KnotId, u16)> = Vec::new();
         let mut sense_domains = alloc::vec![None; n];
-        for (ki, k) in knots.iter().enumerate() {
-            let kid = dense_knot_id(ki, &weave_id)?;
+        for (ki, k) in knots.iter_mut().enumerate() {
             let start = offsets[ki];
             let inbound = &inbound_edges[start..offsets[ki + 1]];
             for p in ports_of(&k.kind) {
@@ -380,7 +491,7 @@ impl CompiledWeave {
                 KnotKind::Delay { ticks } if *ticks != 0 => {
                     let (offset, end) =
                         delay_buffer_layout(delay_buffer_len, usize::from(*ticks), &weave_id)?;
-                    delay_offsets.push((kid, offset));
+                    k.ring = offset;
                     delay_buffer_len = end;
                 }
                 KnotKind::SignalOut { .. } => act_signals += 1,
@@ -389,12 +500,9 @@ impl CompiledWeave {
             }
         }
 
-        let schedule = Schedule::build(
-            &knots,
-            topo,
-            |kid| &inbound_edges[offsets[usize::from(kid)]..offsets[usize::from(kid) + 1]],
-            &delay_offsets,
-        );
+        let schedule = Schedule::build(&knots, topo, |kid| {
+            &inbound_edges[offsets[usize::from(kid)]..offsets[usize::from(kid) + 1]]
+        });
 
         let seed_mix = fnv1a64(weave_id.as_bytes());
         let state_fingerprint = crate::runtime_impl::runtime_state::runtime_fingerprint_for(
@@ -413,8 +521,11 @@ impl CompiledWeave {
                 delay_buffer_len,
                 act_signals,
                 act_emits,
+                stateless: knot_set(knots.iter().map(|knot| !knot.keeps_state())),
                 knots,
-                name_to_id: names.into_iter().collect(),
+                stateful,
+                limited,
+                names: Names::new(names),
                 path_names,
                 cmd_names,
                 inbound_edge_count: edges.len(),
@@ -447,11 +558,19 @@ impl CompiledWeave {
         Ok(Runtime {
             owner,
             plan: Arc::clone(&self.plan),
-            sense_values: alloc::vec![ZERO; n],
-            values: self.plan.schedule.values.clone(),
-            port_vals: alloc::vec![ZERO; n * MAX_PORTS],
-            knots: alloc::vec![KnotState::default(); n],
-            delay_buf: alloc::vec![ZERO; self.plan.delay_buffer_len],
+            state: State {
+                sense_values: alloc::vec![ZERO; n],
+                values: self.plan.schedule.values.clone(),
+                port_vals: Vec::new(),
+                // Before the first loom every port reads as zero, constants included.
+                ports_written: true,
+                knots: alloc::vec![KnotState::default(); self.plan.stateful.len()],
+                authored: false,
+                delay_buf: alloc::vec![ZERO; self.plan.delay_buffer_len],
+                tick: 0,
+                phase: 0,
+                rng: (base.0 ^ self.plan.seed_mix) | 1,
+            },
             out_signals: Vec::with_capacity(self.plan.act_signals),
             out_emits: Vec::with_capacity(
                 self.plan
@@ -459,11 +578,6 @@ impl CompiledWeave {
                     .min(usize::from(self.plan.max_emits_per_tick)),
             ),
             dropped_emits: 0,
-            tick: 0,
-            phase: 0,
-            // Before the first loom every port reads as zero, constants included.
-            ports_written: true,
-            rng: (base.0 ^ self.plan.seed_mix) | 1,
             state_fingerprint: self.plan.state_fingerprint,
         })
     }
@@ -480,7 +594,7 @@ impl Runtime {
     /// Last host tick supplied to `begin_frame` or restored from a checkpoint.
     /// Starts at zero. Settling does not advance the host clock.
     pub const fn tick(&self) -> u64 {
-        self.tick
+        self.state.tick
     }
 
     /// Compile a weave and allocate its first independent runtime.
@@ -501,12 +615,12 @@ impl Runtime {
     /// Restart the shared random stream using the same seed mix as bind.
     /// This does not reset gate history or replace a held sample.
     pub fn reseed(&mut self, seed: Seed) {
-        self.rng = (seed.0 ^ self.plan.seed_mix) | 1;
+        self.state.rng = (seed.0 ^ self.plan.seed_mix) | 1;
     }
 
     /// Resolve a `SignalIn` knot name, returning `None` for other knot kinds.
     pub fn sense_id(&self, name: &str) -> Option<SenseId> {
-        let knot = self.plan.name_to_id.get(name).copied()?;
+        let knot = self.plan.names.get(name)?;
         if !matches!(
             self.plan.knots.get(usize::from(knot))?.kind,
             KnotKind::SignalIn { .. }
@@ -518,7 +632,7 @@ impl Runtime {
 
     /// Resolve a required `SignalIn` knot for a typed recipe port.
     pub fn required_sense(&self, name: &str) -> Result<SenseId, RecipeResolveError> {
-        let Some(knot) = self.plan.name_to_id.get(name).copied() else {
+        let Some(knot) = self.plan.names.get(name) else {
             return Err(RecipeResolveError::Missing {
                 endpoint: RecipeEndpoint::SignalIn,
                 name: String::from(name),
@@ -542,10 +656,8 @@ impl Runtime {
 
     /// Resolve an author knot name for checked tooling access.
     pub fn knot_id(&self, name: &str) -> Option<KnotHandle> {
-        self.plan
-            .name_to_id
-            .get(name)
-            .map(|knot| KnotHandle::new(self.owner, knot.get()))
+        let knot = self.plan.names.get(name)?;
+        Some(KnotHandle::new(self.owner, knot.get()))
     }
 
     /// Resolve a required author knot for a typed recipe port.
@@ -619,8 +731,8 @@ impl Runtime {
     /// count. Held senses and settled ports retain their previous values.
     #[inline]
     pub fn begin_frame(&mut self, time: HostTime) {
-        self.tick = time.tick;
-        self.phase = 1;
+        self.state.tick = time.tick;
+        self.state.phase = 1;
         self.out_signals.clear();
         self.out_emits.clear();
         self.dropped_emits = 0;
@@ -632,7 +744,7 @@ impl Runtime {
         PortWriter {
             owner: self.owner,
             sense_domains: &self.plan.sense_domains,
-            sense_values: &mut self.sense_values,
+            sense_values: &mut self.state.sense_values,
         }
     }
 
@@ -652,7 +764,7 @@ impl Runtime {
 
     /// Length of the flat delay ring (sized at bind).
     pub fn delay_buf_len(&self) -> usize {
-        self.delay_buf.len()
+        self.state.delay_buf.len()
     }
 
     #[inline]
@@ -675,10 +787,9 @@ impl Runtime {
 
     /// Read a catalog port, returning a handle error for a foreign knot or invalid address.
     ///
-    /// After [`Self::loom`], reading an intermediate port skipped by an optimized
-    /// choice allocates a temporary buffer and evaluates the deferred operations.
-    /// This never advances state or appends effects. For a value needed on every
-    /// frame, wire it to a `SignalOut` so it stays in the regular settle pass.
+    /// Reconstructing a deferred choice port allocates a temporary buffer
+    /// without advancing state or appending effects. For a level you read
+    /// every frame, wire a `SignalOut` and use [`Self::signal`].
     #[inline]
     pub fn get_port_checked(
         &self,
@@ -692,10 +803,10 @@ impl Runtime {
     fn port(&self, index: usize) -> Signal {
         let schedule = &self.plan.schedule;
         let slot = schedule.port_slots[index] as usize;
-        if self.ports_written {
-            self.port_vals[index]
+        if self.state.ports_written {
+            self.state.port_vals.get(index).copied().unwrap_or(ZERO)
         } else if slot < schedule.loom_values {
-            self.values[slot]
+            self.state.values[slot]
         } else {
             self.hidden_port(slot)
         }
@@ -703,48 +814,16 @@ impl Runtime {
 
     #[cold]
     fn hidden_port(&self, slot: usize) -> Signal {
-        let mut values = self.values.clone();
+        let mut values = self.state.values.clone();
         settle_hidden(&mut values, &self.plan.schedule);
         values[slot]
     }
 
-    /// Store every port value by `knot * MAX_PORTS + slot`, as checkpoints do.
-    pub(crate) fn port_rows_into(&self, rows: &mut Vec<Signal>) {
-        rows.clear();
-        if self.ports_written {
-            rows.extend_from_slice(&self.port_vals);
-            return;
-        }
-        let schedule = &self.plan.schedule;
-        let first = self.port_vals.len();
-        if schedule.loom_values == self.values.len() {
-            rows.resize(first, ZERO);
-            schedule.write_ports(&self.values, rows);
-            return;
-        }
-        // Only optimized choices need scratch space. Keep it past the rows in
-        // the caller's buffer so later snapshot_into calls can reuse it.
-        rows.reserve(first + self.values.len());
-        rows.resize(first, ZERO);
-        rows.extend_from_slice(&self.values);
-        let (ports, values) = rows.split_at_mut(first);
-        settle_hidden(values, schedule);
-        schedule.write_ports(values, ports);
-        rows.truncate(first);
-    }
-
-    /// Replace the port rows the host sees until the next loom.
-    pub(crate) fn write_port_rows(&mut self, rows: &[Signal]) {
-        self.port_vals.copy_from_slice(rows);
-        self.ports_written = true;
-    }
-
     /// Write a catalog port, leaving storage unchanged on a handle error.
     ///
-    /// This changes only the addressed port, not its peers on the same thread.
-    /// The first write after [`Self::loom`] materializes all port rows, including
-    /// deferred choice intermediates. The next settle replaces these edits.
-    /// Use [`PortWriter::set_sense`] for host input that persists across frames.
+    /// Only the addressed port changes. The first write after [`Self::loom`]
+    /// expands all port rows and may grow the runtime's buffer. The next
+    /// settle replaces the edit. Use [`PortWriter::set_sense`] for held inputs.
     #[inline]
     pub fn set_port_checked(
         &mut self,
@@ -753,14 +832,14 @@ impl Runtime {
         v: Signal,
     ) -> Result<(), HandleError> {
         let i = self.checked_port_index(knot, slot)?;
-        if !self.ports_written {
-            self.port_vals.fill(ZERO);
-            let schedule = &self.plan.schedule;
-            settle_hidden(&mut self.values, schedule);
-            schedule.write_ports(&self.values, &mut self.port_vals);
-            self.ports_written = true;
+        if !self.state.ports_written {
+            self.plan
+                .port_rows_into(&self.state.values, &mut self.state.port_vals);
+            self.state.ports_written = true;
         }
-        self.port_vals[i] = v;
+        let ports = self.plan.schedule.port_slots.len();
+        self.state.port_vals.resize(ports, ZERO);
+        self.state.port_vals[i] = v;
         Ok(())
     }
 
@@ -870,12 +949,12 @@ mod tests {
         b.connect(from, to).unwrap();
         let weave = b.build().unwrap();
         let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
-        assert_eq!(rt.plan.schedule.senses, [(KnotId::from_raw(0), 1)]);
+        assert_eq!(rt.plan.schedule.senses, [(KnotId::from_raw(0), 0)]);
         assert!(rt.plan.schedule.on_starts.is_empty());
         assert_eq!(
-            rt.values[..],
+            rt.state.values[..],
             [ZERO, ZERO, ONE, ZERO],
-            "zero, sense, constant, Not"
+            "sense, zero, constant, Not"
         );
         let mut b = Weave::builder("e").unwrap();
         let k_btn = b
@@ -900,7 +979,7 @@ mod tests {
             .collect();
         assert_eq!(
             slots,
-            [[1, 1, 0]],
+            [[0, 0, 1]],
             "the unwired enable reads the trigger, the unwired payload reads zero"
         );
     }
@@ -930,7 +1009,7 @@ mod tests {
             },
         )
         .unwrap();
-        let cmd = rt.plan.knots[usize::from(*rt.plan.name_to_id.get("em").unwrap())]
+        let cmd = rt.plan.knots[usize::from(rt.plan.names.get("em").unwrap())]
             .cmd
             .unwrap();
         assert_eq!(rt.cmd_name(CmdId::new(rt.owner, cmd)), Ok("fire"));
@@ -1126,6 +1205,34 @@ mod tests {
             .err()
             .expect("a cyclic graph cannot yield a complete order");
         assert!(matches!(error, BindError::InvalidTopology { .. }));
+    }
+
+    #[test]
+    fn every_name_resolves_at_the_knot_limit() {
+        let knots = (0..u16::MAX)
+            .map(|i| {
+                knot(
+                    &alloc::format!("k{i}"),
+                    KnotKind::constant(ONE, SignalDomain::Bool),
+                )
+            })
+            .collect();
+        let compiled = CompiledWeave::compile(
+            unchecked_weave("full", knots, Vec::new()),
+            CompileOpts {
+                budget: Budget {
+                    max_knots: u16::MAX,
+                    ..Budget::default()
+                },
+                ..CompileOpts::default()
+            },
+        )
+        .unwrap();
+        for i in 0..u16::MAX {
+            let id = compiled.plan.names.get(&alloc::format!("k{i}"));
+            assert_eq!(id, Some(KnotId::from_raw(i)));
+        }
+        assert_eq!(compiled.plan.names.get("k65535"), None);
     }
 
     #[test]

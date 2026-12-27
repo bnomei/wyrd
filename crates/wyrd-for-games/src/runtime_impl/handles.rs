@@ -5,7 +5,7 @@
 //! handle returns [`crate::HandleError::ForeignRuntime`].
 
 use super::bind::{CompiledPlan, Runtime, MAX_PORTS};
-use super::{HandleError, RecipeEndpoint, RecipeResolveError, StateRef};
+use super::{HandleError, RecipeEndpoint, RecipeResolveError};
 use crate::foundation::{KnotKind, Signal};
 
 macro_rules! runtime_handle {
@@ -56,8 +56,8 @@ pub struct OutputHandle {
     output: OutputSlot,
 }
 
-/// A sink reads its own materialized row after a direct edit or restore,
-/// but the producing value slot after a settle. Neither read needs a replay.
+/// A sink needs both addresses: an edited or decoded port row can differ
+/// from the producer's settled value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct OutputSlot {
     pub(super) knot: u16,
@@ -87,7 +87,7 @@ impl CompiledPlan {
     }
 
     pub(super) fn sink(&self, name: &str) -> Result<OutputSlot, RecipeResolveError> {
-        let Some(&id) = self.name_to_id.get(name) else {
+        let Some(id) = self.names.get(name) else {
             return Err(RecipeResolveError::Missing {
                 endpoint: RecipeEndpoint::Knot,
                 name: name.into(),
@@ -112,8 +112,8 @@ impl CompiledPlan {
 }
 
 impl Runtime {
-    /// Resolve the only producer on a host path. A missing or shared path
-    /// fails at bind time. Use [`Self::required_sink`] to disambiguate.
+    /// Resolve the only `SignalOut` on a host path. Returns an error for
+    /// missing or shared paths. Use [`Self::required_sink`] to disambiguate.
     pub fn required_output(&self, path: &str) -> Result<OutputHandle, RecipeResolveError> {
         Ok(OutputHandle {
             owner: self.owner,
@@ -134,6 +134,6 @@ impl Runtime {
     #[inline]
     pub fn signal(&self, handle: OutputHandle) -> Result<Signal, HandleError> {
         self.ensure_owner(handle.owner, "output")?;
-        Ok(StateRef::from(self).signal(handle.output))
+        Ok(self.state.signal(handle.output))
     }
 }

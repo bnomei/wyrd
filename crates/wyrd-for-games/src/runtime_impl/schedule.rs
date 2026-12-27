@@ -20,19 +20,17 @@ pub(crate) type Inbound = (KnotId, PortSlot, PortSlot);
 
 /// Immutable execution plan shared by every instance of one compiled weave.
 pub(crate) struct Schedule {
-    /// Initial values. Slot zero stays zero and backs every unwired input.
-    /// SignalIn outputs follow it in knot order.
+    /// `SignalIn` slots in authored order, then the shared zero for unwired
+    /// inputs, followed by constants and computed values.
     pub(crate) values: Vec<Signal>,
     /// Value slot behind each port, by `knot * MAX_PORTS + port`.
     pub(crate) port_slots: Vec<u32>,
-    /// `(port, slot)` pairs excluding slot zero, which needs no copy into zeroed rows.
-    ports: Vec<(u32, u32)>,
     /// First knot and slot of each `LANES`-wide group. Both indices must
     /// be consecutive within a group for loom to copy the slice.
     pub(crate) sense_groups: Vec<(KnotId, u32)>,
     /// Individual copies start with the first short or nonconsecutive group.
     pub(crate) senses: Vec<(KnotId, u32)>,
-    pub(crate) on_starts: Vec<(KnotId, u32)>,
+    pub(crate) on_starts: Vec<(u16, u32)>,
     /// `(input slot, interned path)` for each `SignalOut`.
     pub(crate) signal_outs: Vec<(u32, u16)>,
     /// Topological order determines which commands fit under the frame's emit cap.
@@ -50,6 +48,9 @@ pub(crate) struct Schedule {
     pub(crate) loom_runs: usize,
     /// First value slot that requires the deferred runs.
     pub(crate) loom_values: usize,
+    /// Deferred outputs in slot order, followed by their readers' input ports.
+    /// Checkpoint equality checks both ends because direct writes can split them.
+    pub(crate) deferred_ports: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -73,16 +74,16 @@ pub(crate) struct Run {
     pub(crate) start: u32,
 }
 
-/// A knot scheduled for individual dispatch. Its ID addresses runtime state
-/// independently of the order in which the steps run.
+/// A knot scheduled for individual dispatch.
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
-    /// Slot of each input; unwired inputs read slot zero.
+    /// Slot of each input; unwired inputs read the slot that stays zero.
     pub(crate) sources: [u32; 3],
     /// First output slot.
     pub(crate) out: u32,
     pub(crate) tag: KindTag,
-    pub(crate) kid: KnotId,
+    /// [`ResolvedKnot::state`], independent of the order in which the steps run.
+    pub(crate) state: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +92,7 @@ pub(crate) struct EmitStep {
     /// An unwired enable reuses the trigger, which is true on every rising edge.
     pub(crate) enable: u32,
     pub(crate) payload: u32,
-    pub(crate) kid: KnotId,
+    pub(crate) state: u16,
     pub(crate) cmd: u16,
 }
 
@@ -159,18 +160,18 @@ enum Work {
 }
 
 impl Schedule {
-    /// `topo` orders producers before readers. Delay offsets are sorted by
-    /// knot ID so run grouping cannot change the checkpoint's ring layout.
+    /// Schedule producers before their readers without changing the delay
+    /// offsets assigned at bind.
     pub(crate) fn build<'a>(
         knots: &[ResolvedKnot],
         topo: Vec<KnotId>,
         inbound: impl Fn(KnotId) -> &'a [Inbound],
-        delay_offsets: &[(KnotId, u16)],
     ) -> Self {
+        let is_sense = |knot: &&ResolvedKnot| matches!(knot.kind, KnotKind::SignalIn { .. });
+        let zero = knots.iter().filter(is_sense).count() as u32;
         let mut schedule = Self {
             values: Vec::with_capacity(knots.len() + 1),
-            port_slots: alloc::vec![0; knots.len() * MAX_PORTS],
-            ports: Vec::new(),
+            port_slots: alloc::vec![zero; knots.len() * MAX_PORTS],
             sense_groups: Vec::new(),
             senses: Vec::new(),
             on_starts: Vec::new(),
@@ -183,6 +184,7 @@ impl Schedule {
             pure: false,
             loom_runs: 0,
             loom_values: 0,
+            deferred_ports: Vec::new(),
         };
         let items = schedule.expand(knots, topo, &inbound);
         let Lowering { roles, scans } = Lowering::new(&items, schedule.port_slots.len());
@@ -202,12 +204,16 @@ impl Schedule {
                             schedule.place_pick(scans[*scan].row, values, items[index].out);
                         }
                         (_, Operation::Step(tag)) => {
-                            schedule.place_step(&items[index], tag, delay_offsets);
+                            let knot = &knots[usize::from(items[index].kid)];
+                            schedule.place_step(&items[index], tag, knot);
                         }
                         (_, Operation::Pure(..)) => {
                             let out = schedule.open(key.kind, 1);
                             schedule.read(items[index].inputs());
                             schedule.port_slots[items[index].out as usize] = out;
+                            if hidden {
+                                schedule.deferred_ports.push(items[index].out);
+                            }
                         }
                         (_, Operation::Map(plan)) => {
                             let source = schedule.place_planned(key.kind, &items[index]);
@@ -231,7 +237,7 @@ impl Schedule {
                                 trigger,
                                 enable: if enable_wired { enable } else { trigger },
                                 payload,
-                                kid,
+                                state: knots[usize::from(kid)].state,
                                 cmd: knots[usize::from(kid)].cmd.unwrap_or_default(),
                             });
                         }
@@ -253,21 +259,15 @@ impl Schedule {
         schedule.port_slots.truncate(knots.len() * MAX_PORTS);
         for kid in (0..knots.len()).map(|kid| KnotId::from_raw(kid as u16)) {
             for &(from, output, to) in inbound(kid) {
-                let source = usize::from(from) * MAX_PORTS + usize::from(output);
-                schedule.port_slots[usize::from(kid) * MAX_PORTS + usize::from(to)] =
-                    schedule.port_slots[source];
+                let slot = schedule.port_slots[usize::from(from) * MAX_PORTS + usize::from(output)];
+                let port = usize::from(kid) * MAX_PORTS + usize::from(to);
+                schedule.port_slots[port] = slot;
+                if slot as usize >= schedule.loom_values {
+                    schedule.deferred_ports.push(port as u32);
+                }
             }
         }
-        let slots = (0..).zip(schedule.port_slots.iter().copied());
-        schedule.ports = slots.filter(|&(_, slot)| slot != 0).collect();
         schedule
-    }
-
-    /// Expand fully settled slots into zeroed port rows in checkpoint order.
-    pub(crate) fn write_ports(&self, values: &[Signal], ports: &mut [Signal]) {
-        for &(port, slot) in &self.ports {
-            ports[port as usize] = values[slot as usize];
-        }
     }
 
     fn seed(&mut self, value: Signal) -> u32 {
@@ -283,7 +283,6 @@ impl Schedule {
         topo: Vec<KnotId>,
         inbound: &impl Fn(KnotId) -> &'a [Inbound],
     ) -> Vec<Item> {
-        self.seed(ZERO);
         for (ki, knot) in knots.iter().enumerate() {
             if let KnotKind::SignalIn { .. } = knot.kind {
                 let slot = self.seed(ZERO);
@@ -291,6 +290,7 @@ impl Schedule {
                 self.senses.push((KnotId::from_raw(ki as u16), slot));
             }
         }
+        self.seed(ZERO);
         let consecutive = |group: &&[(KnotId, u32)]| {
             usize::from(group[LANES - 1].0) == usize::from(group[0].0) + LANES - 1
         };
@@ -310,7 +310,7 @@ impl Schedule {
                 KnotKind::OnStart => {
                     let slot = self.seed(ZERO);
                     self.port_slots[ki * MAX_PORTS] = slot;
-                    self.on_starts.push((kid, slot));
+                    self.on_starts.push((knots[ki].state, slot));
                 }
                 KnotKind::Constant { value, .. } => {
                     self.port_slots[ki * MAX_PORTS] = self.seed(value);
@@ -409,14 +409,16 @@ impl Schedule {
         let slot = |&(fact, row): &(u32, u32)| (self.port_slots[fact as usize] as usize, row);
         let mut needs: Vec<(usize, u32)> = scan.needs.iter().map(slot).collect();
         needs.sort_unstable();
-        // Slot zero, one fact and two outputs guarantee a full block. The
-        // last block may overlap another or the outputs: unused lanes have
-        // zero requirement masks and cannot eliminate a row.
+        // The last block may overlap another block or the outputs. Unused
+        // lanes have zero masks and cannot eliminate a row.
         let last_block = self.values.len() - LANES;
+        // Keep fact blocks aligned with the groups copied by `loom` and `eval`.
+        let grouped = self.sense_groups.len() * LANES;
         let mut blocks: Vec<usize> = Vec::new();
         for &(slot, _) in &needs {
             if blocks.last().map_or(true, |&block| slot >= block + LANES) {
-                blocks.push(slot.min(last_block));
+                let into_group = if slot < grouped { slot % LANES } else { 0 };
+                blocks.push((slot - into_group).min(last_block));
             }
         }
         let rows = scan.conditions.len();
@@ -452,13 +454,10 @@ impl Schedule {
         self.port_slots[result as usize] = out;
     }
 
-    fn place_step(&mut self, item: &Item, tag: KindTag, rings: &[(KnotId, u16)]) {
+    fn place_step(&mut self, item: &Item, tag: KindTag, knot: &ResolvedKnot) {
         let mut tag = tag;
         if let KindTag::Delay { offset, .. } = &mut tag {
-            let ring = rings
-                .binary_search_by_key(&item.kid, |&(kid, _)| kid)
-                .expect("every nonempty delay has a ring");
-            *offset = rings[ring].1;
+            *offset = knot.ring;
         }
         let out = self.open(RunKind::Steps, tag.outputs());
         let [a, b, c, _] = item.inputs.map(|value| self.port_slots[value as usize]);
@@ -466,7 +465,7 @@ impl Schedule {
             sources: [a, b, c],
             out,
             tag,
-            kid: item.kid,
+            state: knot.state,
         });
         let ports = &mut self.port_slots[item.outputs()];
         for (port, slot) in ports.iter_mut().zip(out..) {

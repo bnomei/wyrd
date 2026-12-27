@@ -4,8 +4,9 @@ mod common;
 
 use common::signal_out_value;
 use wyrd::{
-    BindOpts, CompileOpts, CompiledWeave, FlagPriority, HostTime, KnotKind, PortSlot, RestoreError,
-    Runtime, RuntimePreset, RuntimePresetEntry, Signal, SignalDomain, Weave, ONE, ZERO,
+    BindOpts, CalcOp, CompileOpts, CompiledWeave, FlagPriority, HostTime, KnotKind, PortSlot,
+    RestoreError, Runtime, RuntimePreset, RuntimePresetEntry, Signal, SignalDomain, Weave, ONE,
+    ZERO,
 };
 
 fn weave(id: &str) -> Weave {
@@ -451,6 +452,238 @@ fn refresh_overwrites_incompatible_larger_state_without_stale_tails() {
     restored.restore(&state).unwrap();
     assert_eq!(outbox_values(&restored), (Vec::new(), Vec::new(), 0));
     assert!(restored.outbox().emits().is_empty());
+}
+
+// The choice defers intermediate ports while the delay and counter advance.
+fn choice_weave() -> Weave {
+    Weave::compose("saved-choice", |c| {
+        let input = c.bool_input("input")?;
+        let late = c.delay("late", 3, &input)?;
+        let steps = c.counter("steps", Some(&late), None, None)?;
+        let idle = c.not("idle", &input)?;
+        let both = c.and("both", &input, &late)?;
+        let neither = c.and("neither", &idle, &late)?;
+        let one = c.count_constant("one", 1)?;
+        let next = c.calc("next", CalcOp::Add, &steps, &one)?;
+        let choice = c.last(
+            "choose",
+            &one,
+            &[
+                ("input", &input, &one),
+                ("late", &late, &next),
+                ("idle", &idle, &steps),
+                ("both", &both, &next),
+                ("neither", &neither, &one),
+            ],
+        )?;
+        c.signal_out("output", "value", &choice.out)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_save_has_the_same_ports_for_every_plan_and_after_a_port_write() {
+    let graph = choice_weave();
+    let compile = || CompiledWeave::compile(graph.clone(), CompileOpts::default()).unwrap();
+    let plans = [compile(), compile()];
+    let names: Vec<_> = graph.knots().iter().map(|knot| knot.id.clone()).collect();
+    let ports = |rt: &Runtime| -> Vec<Option<Signal>> {
+        let knots = names.iter().map(|name| rt.knot_id(name).unwrap());
+        knots
+            .flat_map(|knot| (0..5).map(move |slot| (knot, PortSlot::new(slot))))
+            .map(|(knot, slot)| rt.get_port_checked(knot, slot).ok())
+            .collect()
+    };
+    let run = |rt: &mut Runtime, ticks: core::ops::Range<u64>| -> Vec<_> {
+        let step = |now| {
+            tick(rt, now, if now % 3 == 1 { ONE } else { ZERO });
+            outbox_values(rt)
+        };
+        ticks.map(step).collect()
+    };
+
+    let mut source = plans[0].instantiate(None).unwrap();
+    run(&mut source, 0..8);
+    let settled = source.snapshot();
+    let expected = ports(&source);
+    // Writing back an unchanged port makes the next save store every port.
+    let output = source.knot_id("output").unwrap();
+    let value = source.get_port_checked(output, PortSlot::new(0)).unwrap();
+    source
+        .set_port_checked(output, PortSlot::new(0), value)
+        .unwrap();
+    let written = source.snapshot();
+    assert_eq!(settled, written);
+    assert_eq!(written, settled);
+    assert_eq!(format!("{settled:?}"), format!("{written:?}"));
+    let future = run(&mut source, 8..14);
+
+    for (plan, save) in plans.iter().flat_map(|p| [(p, &settled), (p, &written)]) {
+        let mut copy = plan.instantiate(None).unwrap();
+        run(&mut copy, 0..3);
+        copy.restore(save).unwrap();
+        assert_eq!(ports(&copy), expected);
+        assert_eq!(&copy.snapshot(), save);
+        assert_eq!(run(&mut copy, 8..14), future);
+        assert_eq!(copy.snapshot(), source.snapshot());
+        assert_ne!(&copy.snapshot(), save);
+
+        copy.restore(save).unwrap();
+        let steps = copy.knot_id("steps").unwrap();
+        let count = PortSlot::new(3);
+        assert_eq!(
+            copy.get_port_checked(steps, count).unwrap(),
+            wyrd::from_count(2)
+        );
+        copy.set_port_checked(steps, count, wyrd::from_count(9))
+            .unwrap();
+        let differing = ports(&copy)
+            .iter()
+            .zip(&expected)
+            .filter(|(now, then)| now != then)
+            .count();
+        assert_eq!(differing, 1);
+        assert_ne!(&copy.snapshot(), save);
+    }
+}
+
+#[cfg(feature = "serde-json")]
+#[test]
+fn unused_entries_of_a_decoded_save_survive_later_saves() {
+    use wyrd::{runtime_state_from_json, runtime_state_to_json};
+    let graph = choice_weave();
+    let position = |name: &str| graph.knots().iter().position(|knot| knot.id == name);
+    let stateful = [position("late"), position("steps")];
+    let plan = CompiledWeave::compile(graph.clone(), CompileOpts::default()).unwrap();
+    let mut clean = plan.instantiate(None).unwrap();
+    for now in 0..6 {
+        tick(&mut clean, now, if now % 2 == 0 { ONE } else { ZERO });
+    }
+    let encode = |state| runtime_state_to_json(&state).unwrap();
+    let edit = |text: &str| {
+        let mut wire: serde_json::Value = serde_json::from_str(text).unwrap();
+        for knot in (0..graph.knots().len()).filter(|&knot| !stateful.contains(&Some(knot))) {
+            wire["counter"][knot] = serde_json::json!(knot + 1);
+            wire["timer_left"][knot] = serde_json::json!(knot + 2);
+            wire["flag"][knot] = serde_json::json!(knot % 2 == 0);
+        }
+        runtime_state_from_json(&wire.to_string()).unwrap()
+    };
+
+    let saved = clean.snapshot();
+    let edited = edit(&encode(saved.clone()));
+    let mut other = plan.instantiate(None).unwrap();
+    other.restore(&edited).unwrap();
+    assert_eq!(other.snapshot(), edited);
+    assert_ne!(other.snapshot(), saved);
+    for now in 6..10 {
+        for rt in [&mut clean, &mut other] {
+            tick(rt, now, if now % 2 == 0 { ONE } else { ZERO });
+        }
+        assert_eq!(outbox_values(&other), outbox_values(&clean));
+        assert_eq!(other.inspect_state(), clean.inspect_state());
+        assert_eq!(other.snapshot(), edit(&encode(clean.snapshot())));
+    }
+    let last = other.snapshot();
+    other.restore(&saved).unwrap();
+    assert_eq!(encode(other.snapshot()), encode(saved));
+    other.restore(&last).unwrap();
+    assert_eq!(encode(other.snapshot()), encode(last));
+}
+
+#[cfg(feature = "serde-json")]
+#[test]
+fn a_decoded_save_equals_its_source_until_any_entry_changes() {
+    use wyrd::{runtime_state_from_json, runtime_state_to_json};
+    let graph = choice_weave();
+    let plan = CompiledWeave::compile(graph.clone(), CompileOpts::default()).unwrap();
+    let mut rt = plan.instantiate(None).unwrap();
+    for now in 0..6 {
+        tick(&mut rt, now, if now % 2 == 0 { ONE } else { ZERO });
+    }
+    let saved = rt.snapshot();
+    let text = runtime_state_to_json(&saved).unwrap();
+    let decoded = runtime_state_from_json(&text).unwrap();
+    assert_eq!(saved, decoded);
+    assert_eq!(decoded, saved);
+
+    let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let assert_differs = |field: &str, entries: &[usize]| {
+        let mut edited = wire.clone();
+        for &index in entries {
+            let entry = &mut edited[field][index];
+            *entry = match entry.as_bool() {
+                Some(flag) => (!flag).into(),
+                None => (entry.as_i64().unwrap() ^ 1).into(),
+            };
+        }
+        let edited = runtime_state_from_json(&edited.to_string()).unwrap();
+        assert_ne!(saved, edited, "{field} {entries:?}");
+        assert_ne!(edited, saved, "{field} {entries:?}");
+    };
+    let arrays = wire.as_object().unwrap().iter();
+    let arrays: Vec<_> = arrays
+        .filter_map(|(k, v)| Some((k, v.as_array()?.len())))
+        .collect();
+    assert_eq!(arrays.len(), 10);
+    for (field, len) in arrays {
+        (0..len).for_each(|index| assert_differs(field, &[index]));
+    }
+
+    // A wrong output must not pass because every port that reads it agrees.
+    let port = |end: &wyrd::PortRefDef| {
+        let knot = graph.knots().iter().position(|knot| knot.id == end.knot);
+        let knot = knot.unwrap();
+        let slot = wyrd::slot_of(&graph.knots()[knot].kind, &end.port).unwrap();
+        knot * 8 + usize::from(slot)
+    };
+    for source in graph.threads().iter().map(|thread| &thread.from) {
+        let threads = graph.threads().iter();
+        let readers = threads.filter(|thread| thread.from == *source);
+        let mut ports: Vec<_> = readers.map(|thread| port(&thread.to)).collect();
+        ports.push(port(source));
+        assert_differs("port_vals", &ports);
+    }
+}
+
+#[cfg(feature = "signal-f32")]
+#[test]
+fn restore_names_where_an_overflow_was_saved() {
+    let graph = Weave::compose("overflow", |c| {
+        let input = c.level_input("input")?;
+        let square = c.calc("square", CalcOp::Mul, &input, &input)?;
+        let late = c.delay("late", 2, &square)?;
+        c.signal_out("output", "value", &late)
+    })
+    .unwrap();
+    let plan = CompiledWeave::compile(graph, CompileOpts::default()).unwrap();
+    let mut rt = plan.instantiate(None).unwrap();
+    tick(&mut rt, 0, ONE);
+    let valid = rt.snapshot();
+    // Eight slots per knot put `square.out` at 10 and `late.out` at 17.
+    let mut save = rt.snapshot();
+    for (now, input, field, knot) in [
+        (1, 1e30, "port_vals", 10),
+        (2, 1.0, "delay_buf", 1),
+        (3, 1.0, "port_vals", 17),
+    ] {
+        tick(&mut rt, now, input);
+        rt.snapshot_into(&mut save);
+        let mut other = plan.instantiate(None).unwrap();
+        other.restore(&valid).unwrap();
+        let domain = SignalDomain::Level;
+        let expected = RestoreError::InvalidSignal {
+            field,
+            knot,
+            domain,
+        };
+        assert_eq!(plan.checked_state(&save).err(), Some(expected.clone()));
+        assert_eq!(other.restore(&save), Err(expected));
+        assert_eq!(other.snapshot(), valid);
+    }
+    tick(&mut rt, 4, 1.0);
+    rt.snapshot_into(&mut save);
+    assert!(plan.checked_state(&save).is_ok());
 }
 
 #[test]

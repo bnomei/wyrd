@@ -141,3 +141,31 @@ fn output_levels_survive_restore_and_distinguish_sinks_sharing_a_path() {
     rt.loom();
     assert_eq!(rt.signal(pulse), Ok(ZERO));
 }
+
+#[test]
+fn every_name_in_a_large_graph_resolves_to_its_own_knot() {
+    let name = |i: i32| format!("room {i}{}", if i % 3 == 0 { " door" } else { "" });
+    let graph = Weave::compose("names", |c| {
+        for i in 0..200 {
+            c.count_input(name(i))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut rt = Runtime::bind(graph, BindOpts::default()).unwrap();
+    for i in 0..200 {
+        let sense = rt.sense_id(&name(i)).unwrap();
+        rt.port_writer()
+            .set_sense(sense, wyrd::from_count(i))
+            .unwrap();
+    }
+    rt.loom();
+    for i in 0..200 {
+        let knot = rt.knot_id(&name(i)).unwrap();
+        let port = rt.get_port_checked(knot, PortSlot::new(0));
+        assert_eq!(port, Ok(wyrd::from_count(i)), "{}", name(i));
+    }
+    for missing in ["", "room", "room 3", "room 200", "room 1 door"] {
+        assert_eq!(rt.knot_id(missing), None, "{missing}");
+    }
+}

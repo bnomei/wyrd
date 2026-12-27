@@ -1,7 +1,7 @@
 //! Settle a bound graph from the current sense values.
 //!
-//! Even losing choice rows advance their stateful knots. Only pure
-//! intermediates can wait until a port read or checkpoint needs them.
+//! Stateful knots advance even in losing choice rows. Only pure
+//! intermediates can wait until a caller needs their port values.
 
 #[cfg(test)]
 use crate::foundation::SignalDomain;
@@ -33,10 +33,11 @@ impl Runtime {
         let schedule = &self.plan.schedule;
         for &(kid, slot) in &schedule.sense_groups {
             let (kid, slot) = (usize::from(kid), slot as usize);
-            self.values[slot..slot + LANES].copy_from_slice(&self.sense_values[kid..kid + LANES]);
+            self.state.values[slot..slot + LANES]
+                .copy_from_slice(&self.state.sense_values[kid..kid + LANES]);
         }
         for &(kid, slot) in &schedule.senses {
-            self.values[slot as usize] = self.sense_values[usize::from(kid)];
+            self.state.values[slot as usize] = self.state.sense_values[usize::from(kid)];
         }
         self.settle();
     }
@@ -46,7 +47,7 @@ impl Runtime {
         let schedule = &self.plan.schedule;
         if schedule.pure {
             let runs = &schedule.runs[..schedule.loom_runs];
-            settle_pure(&mut self.values, schedule, runs);
+            settle_pure(&mut self.state.values, schedule, runs);
         } else {
             self.settle_stateful();
         }
@@ -56,21 +57,21 @@ impl Runtime {
             .iter()
             .map(|&(slot, path)| SignalOutSample {
                 path: HostPathId::new(self.owner, path),
-                value: self.values[slot as usize],
+                value: self.state.values[slot as usize],
             });
         self.out_signals.extend(samples);
-        self.ports_written = false;
+        self.state.ports_written = false;
         // Restore accepts checkpoints only from a settled frame (phase 2).
-        self.phase = 2;
+        self.state.phase = 2;
     }
 
     #[inline]
     fn settle_stateful(&mut self) {
         let mut state = LoomState {
-            values: &mut self.values,
-            knots: &mut self.knots,
-            delay_buf: &mut self.delay_buf,
-            rng: &mut self.rng,
+            values: &mut self.state.values,
+            knots: &mut self.state.knots,
+            delay_buf: &mut self.state.delay_buf,
+            rng: &mut self.state.rng,
         };
         state.settle(&self.plan.schedule);
         if !self.plan.schedule.emits.is_empty() {
@@ -82,17 +83,17 @@ impl Runtime {
     #[inline(never)]
     fn emit(&mut self) {
         for emit in &self.plan.schedule.emits {
-            let trigger = self.values[emit.trigger as usize];
-            let state = &mut self.knots[usize::from(emit.kid)];
+            let trigger = self.state.values[emit.trigger as usize];
+            let state = &mut self.state.knots[usize::from(emit.state)];
             let prev = core::mem::replace(&mut state.prev_in, trigger);
-            let enable = is_truthy(self.values[emit.enable as usize]);
+            let enable = is_truthy(self.state.values[emit.enable as usize]);
             if !is_truthy(prev) & is_truthy(trigger) & enable {
                 push_emit(
                     &mut self.out_emits,
                     &mut self.dropped_emits,
                     self.plan.max_emits_per_tick,
                     CmdId::new(self.owner, emit.cmd),
-                    self.values[emit.payload as usize],
+                    self.state.values[emit.payload as usize],
                 );
             }
         }
@@ -101,8 +102,8 @@ impl Runtime {
 
 /// Runtime-local output slots for a named weave's `eval`.
 ///
-/// Read these slots immediately after settling. Persistent bindings use
-/// [`Runtime::signal`] because restore replaces port rows, not slots.
+/// Valid immediately after settling. Persistent bindings use [`Runtime::signal`]
+/// to honor direct port edits and restored rows.
 #[cfg(feature = "declarations")]
 pub struct Evaluation<const S: usize, const O: usize> {
     owner: usize,
@@ -114,7 +115,7 @@ impl<const S: usize, const O: usize> Evaluation<S, O> {
     /// Resolve `SignalOut` names in declaration order.
     ///
     /// Reject non-output knots or a graph whose `SignalIn` knots are not
-    /// exactly the first `S` knots. Sense `i` then occupies value slot `i + 1`.
+    /// exactly the first `S` knots. Sense `i` then occupies value slot `i`.
     pub fn resolve(rt: &Runtime, outputs: [&str; O]) -> Result<Self, crate::RecipeResolveError> {
         let senses = &rt.plan.sense_domains;
         if S > senses.len()
@@ -151,9 +152,14 @@ impl<const S: usize, const O: usize> Evaluation<S, O> {
             return Err(HandleError::ForeignRuntime { handle: "knot" });
         }
         sample(&mut rt.port_writer())?;
-        rt.values[1..][..S].copy_from_slice(&rt.sense_values[..S]);
+        // Match the fact blocks read by choice scans.
+        let (values, senses) = (&mut rt.state.values[..S], &rt.state.sense_values[..S]);
+        for start in (0..S).step_by(LANES) {
+            let group = start..S.min(start + LANES);
+            values[group.clone()].copy_from_slice(&senses[group]);
+        }
         rt.settle();
-        Ok(self.slots.map(|slot| rt.values[slot as usize]))
+        Ok(self.slots.map(|slot| rt.state.values[slot as usize]))
     }
 }
 
@@ -167,8 +173,8 @@ struct LoomState<'a> {
 impl LoomState<'_> {
     #[inline]
     fn settle(&mut self, schedule: &Schedule) {
-        for &(kid, slot) in &schedule.on_starts {
-            let done = core::mem::replace(&mut self.knots[usize::from(kid)].on_start_done, true);
+        for &(state, slot) in &schedule.on_starts {
+            let done = core::mem::replace(&mut self.knots[usize::from(state)].on_start_done, true);
             self.values[slot as usize] = from_bool(!done);
         }
 
@@ -187,7 +193,7 @@ impl LoomState<'_> {
 
     #[inline]
     fn settle_step(&mut self, step: &Step) {
-        let state = &mut self.knots[usize::from(step.kid)];
+        let state = &mut self.knots[usize::from(step.state)];
         let out = step.out as usize;
         let input = |values: &[Signal], port: usize| values[step.sources[port] as usize];
         let in0 = input(self.values, 0);
@@ -358,6 +364,32 @@ impl LoomState<'_> {
 pub(crate) fn settle_hidden(values: &mut [Signal], schedule: &Schedule) {
     let steps = settle_pure(values, schedule, &schedule.runs[schedule.loom_runs..]);
     debug_assert!(steps.is_empty(), "steps always settle in loom");
+}
+
+/// Compare deferred choice ports without expanding a compact checkpoint.
+/// The caller has checked the settled ports. Each deferred output must match
+/// its operation, and each input wired to it must have the same bits.
+pub(crate) fn deferred_agree(schedule: &Schedule, rows: &[Signal]) -> bool {
+    let ports = &schedule.deferred_ports;
+    let mut outputs = ports.iter().map(|&port| port as usize);
+    schedule.runs[schedule.loom_runs..].iter().all(|run| {
+        let width = run.kind.width();
+        outputs.by_ref().take(run.len as usize).all(|port| {
+            let inputs = &rows[port - width..port];
+            // Only Select, And and Or can belong to the deferred suffix.
+            let expected = match run.kind {
+                RunKind::Select => inputs[1 + usize::from(is_truthy(inputs[0]))],
+                RunKind::And2 | RunKind::And3 | RunKind::And4 => {
+                    from_bool(inputs.iter().all(|&input| is_truthy(input)))
+                }
+                _ => from_bool(inputs.iter().any(|&input| is_truthy(input))),
+            };
+            bit(expected) == bit(rows[port])
+        })
+    }) && outputs.all(|port| {
+        let output = ports[schedule.port_slots[port] as usize - schedule.loom_values];
+        bit(rows[port]) == bit(rows[output as usize])
+    })
 }
 
 /// Execute consecutive pure runs, returning the unprocessed slice starting

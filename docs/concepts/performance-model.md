@@ -44,20 +44,9 @@ can copy the winner immediately. A computed value, such as a threshold crossing,
 its producer on this pass. Timers, commands and random draws still run even if their values
 lose the choice.
 
-Expose any value you need every frame through `SignalOut`. **Reading a deferred intermediate
-with `get_port_checked` allocates** a temporary buffer and reconstructs the skipped operations
-from the last settle. It does not advance state. A checkpoint also reconstructs these ports;
-`snapshot_into` can reuse the buffer across frames.
-
-## Why that matters for game rules
-
-Puzzles often run continuously: overlap facts change, doors need their current state, movers need
-a current target, and trigger requests must not duplicate while a player remains in a volume.
-Dense runtime handles and precomputed topology keep this rule layer predictable while the host does
-the heavier work—physics, rendering, collision queries, asset loading, and animation.
-
-That is a reason to keep a Weave focused on an active room or puzzle island, not a claim that Wyrd
-alone makes a whole game fast. Profile the complete Sample → Loom → Apply path in your engine.
+Expose levels you read every frame through `SignalOut`. A choice can skip intermediate
+ports during `loom`. Reconstructing them with `get_port_checked` allocates a temporary
+buffer without advancing the graph.
 
 ## Bounds are part of the design
 
@@ -79,13 +68,7 @@ If a field fails validation, earlier writes remain in the stored senses. Retry w
 sample.
 
 Calling `loom` repeatedly *without* `begin_frame` appends effects and can grow the outbox.
-The `zero_alloc_loom` test counts allocator calls while a choice settles, its outputs are read
-and `snapshot_into` refreshes a warm checkpoint.
-
-This is deliberately narrower than a global no-allocation promise. Your host can still allocate
-while sampling, applying effects, logging, building command vectors, running Bevy systems, or doing
-any other game work. On the hottest path, iterate the runtime outbox directly; the convenient
-`outbox_to_commands` helper creates a new `Vec`.
+Iterate the outbox directly to avoid the `Vec` that `outbox_to_commands` creates.
 
 ### Read levels and memory without building a report
 
@@ -99,11 +82,22 @@ only the named edges or delays and the samples you consume. Delay queues expose 
 playback order, so even a wrapped queue needs no copy. `inspect_state()` builds an owned
 report instead. Keep it for diagnostics that need every entry.
 
-Checking a save still validates the full checkpoint. Reuse `plan.checked_state(&save)?`
-across readers, or read the runtime directly after `restore`, which already ran the checks.
 For one level without macros, resolve `required_output` once and use `Runtime::signal`.
-Reading the outbox gives you ordered effects instead: a second settle appends to it and a
-restore empties it, even when a saved level is high.
+Restore clears the outbox but preserves the saved level.
+
+### Reuse checkpoints for rollback
+
+Keep a `RuntimeState` in memory and call `snapshot_into` to reuse its buffers. A snapshot
+shares the compiled plan and normally stores settled values. Direct port edits and nonfinite
+f32 results require full port rows. Switching layouts can grow the buffers.
+
+Compare two checkpoints directly with `==`. This checks the entire continuation without
+allocating. If only a few fields matter, compare views instead.
+
+Serialization writes every port in authored order, including deferred choice intermediates.
+A decoded checkpoint retains no plan and needs full validation. Share
+`plan.checked_state(&save)?` across readers to validate once, or read the runtime after
+a successful `restore`.
 
 ## Numeric paths and constrained hosts
 
