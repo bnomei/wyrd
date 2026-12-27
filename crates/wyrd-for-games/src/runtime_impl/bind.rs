@@ -86,12 +86,12 @@ pub struct CompiledWeave {
 
 pub(crate) struct CompiledPlan {
     weave_id: String,
-    delay_buffer_len: usize,
+    pub(crate) delay_buffer_len: usize,
     act_signals: usize,
     act_emits: usize,
     pub(crate) max_emits_per_tick: u16,
     pub(crate) seed_mix: u64,
-    state_fingerprint: u64,
+    pub(crate) state_fingerprint: u64,
     pub(crate) knots: Vec<ResolvedKnot>,
     /// Author name → dense knot index, in deterministic name order.
     pub(crate) name_to_id: BTreeMap<String, KnotId>,
@@ -251,6 +251,12 @@ fn delay_buffer_layout(
 }
 
 impl CompiledWeave {
+    /// Compatibility fingerprint for checkpoints. Independent compilations
+    /// can share a fingerprint without sharing their authored names.
+    pub fn fingerprint(&self) -> u64 {
+        self.plan.state_fingerprint
+    }
+
     /// Check a validated weave against the host budget and compile a shared plan.
     ///
     /// # Errors
@@ -464,6 +470,19 @@ impl CompiledWeave {
 }
 
 impl Runtime {
+    /// Share this instance's executable plan without copying its state or handles.
+    pub fn compiled(&self) -> CompiledWeave {
+        CompiledWeave {
+            plan: Arc::clone(&self.plan),
+        }
+    }
+
+    /// Last host tick supplied to `begin_frame` or restored from a checkpoint.
+    /// Starts at zero. Settling does not advance the host clock.
+    pub const fn tick(&self) -> u64 {
+        self.tick
+    }
+
     /// Compile a weave and allocate its first independent runtime.
     ///
     /// # Errors
@@ -669,16 +688,6 @@ impl Runtime {
         Ok(self.port(self.checked_port_index(knot, slot)?))
     }
 
-    /// Read port zero, including after restore clears the outbox. The binding
-    /// supplies a `SignalOut` handle; only runtime ownership is checked here.
-    #[cfg(feature = "declarations")]
-    #[doc(hidden)]
-    #[inline]
-    pub fn signal_input(&self, knot: KnotHandle) -> Result<Signal, HandleError> {
-        self.ensure_owner(knot.owner, "knot")?;
-        Ok(self.port(usize::from(knot.index) * MAX_PORTS))
-    }
-
     #[inline]
     fn port(&self, index: usize) -> Signal {
         let schedule = &self.plan.schedule;
@@ -776,7 +785,11 @@ impl Runtime {
         self.set_port_checked(handle, slot, v)
     }
 
-    fn ensure_owner(&self, owner: usize, handle: &'static str) -> Result<(), HandleError> {
+    pub(super) fn ensure_owner(
+        &self,
+        owner: usize,
+        handle: &'static str,
+    ) -> Result<(), HandleError> {
         if owner == self.owner {
             Ok(())
         } else {

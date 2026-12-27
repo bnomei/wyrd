@@ -39,13 +39,13 @@ impl<R: Recipe> Scenario<R> {
         write: impl FnOnce(&mut Frame<'_, R>) -> Result<(), ScenarioError>,
     ) -> Result<(), ScenarioError> {
         let tick = self.next_tick;
-        self.instance.runtime_mut().begin_frame(HostTime { tick });
-        {
-            let (ports, writer) = self.instance.port_writer_with_ports();
-            let mut frame = Frame { ports, writer };
-            write(&mut frame)?;
-        }
-        self.instance.runtime_mut().loom();
+        let (ports, runtime) = self.instance.split_mut();
+        runtime.begin_frame(HostTime { tick });
+        write(&mut Frame {
+            ports,
+            writer: runtime.port_writer(),
+        })?;
+        runtime.loom();
         self.last_tick = Some(tick);
         self.next_tick = self.next_tick.wrapping_add(1);
         Ok(())

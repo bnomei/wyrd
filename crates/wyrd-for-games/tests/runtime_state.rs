@@ -136,10 +136,16 @@ fn compiled_instances_keep_state_phase_and_outboxes_independent() {
     let mut a = plan.instantiate(None).unwrap();
     let mut b = plan.instantiate(None).unwrap();
     let mut control = Runtime::bind(graph, BindOpts::default()).unwrap();
+    assert_eq!(a.tick(), 0);
+    assert_eq!(plan.fingerprint(), control.compiled().fingerprint());
     for (t, input) in [ONE, ZERO, ONE, ZERO, ONE].into_iter().enumerate() {
         tick(&mut a, t as u64, input);
     }
     assert!(b.outbox().signals().is_empty());
+    assert!(matches!(
+        plan.checked_state(&b.snapshot()),
+        Err(RestoreError::InvalidPhase { .. })
+    ));
     assert!(matches!(
         b.restore(&b.snapshot()),
         Err(RestoreError::InvalidPhase { .. })
@@ -148,17 +154,50 @@ fn compiled_instances_keep_state_phase_and_outboxes_independent() {
         tick(&mut b, t, ZERO);
         tick(&mut control, t, ZERO);
         assert_eq!(outbox_values(&b), outbox_values(&control));
-        assert_eq!(
-            format!("{:?}", b.snapshot()),
-            format!("{:?}", control.snapshot())
-        );
+        assert_eq!(b.snapshot(), control.snapshot());
     }
     b.restore(&a.snapshot()).unwrap();
+    assert_eq!(b.tick(), 4);
+    assert_eq!(b.snapshot().tick(), 4);
     assert_eq!(outbox_values(&b), (vec![], vec![], 0));
     for t in 5..12 {
         tick(&mut a, t, ZERO);
         tick(&mut b, t, ZERO);
         assert_eq!(outbox_values(&a), outbox_values(&b));
+    }
+}
+
+#[test]
+fn checkpoint_identity_includes_unreported_state_and_raw_signal_bits() {
+    fn exact<T: Eq>() {}
+    exact::<wyrd::RuntimeState>();
+    #[cfg(feature = "signal-i32")]
+    {
+        exact::<wyrd::RuntimeStateReport>();
+        exact::<wyrd::RuntimeStateEntry>();
+        exact::<wyrd::SignalOutSample>();
+        exact::<wyrd::Emit>();
+        exact::<wyrd::HostCommand>();
+    }
+    let mut rt = Runtime::bind(small_weave(), BindOpts::default()).unwrap();
+    tick(&mut rt, 19, ZERO);
+    let save = rt.snapshot();
+    let report = rt.inspect_state();
+    rt.reseed(wyrd::Seed(12));
+    assert_eq!(rt.inspect_state(), report);
+    assert_ne!(rt.snapshot(), save);
+    rt.restore(&save).unwrap();
+    assert_eq!(rt.snapshot(), save);
+    #[cfg(feature = "signal-f32")]
+    {
+        let output = rt.required_knot("output").unwrap();
+        rt.set_port_checked(output, PortSlot::new(0), -0.0).unwrap();
+        assert_ne!(rt.snapshot(), save);
+        rt.set_port_checked(output, PortSlot::new(0), f32::NAN)
+            .unwrap();
+        let invalid = rt.snapshot();
+        assert_eq!(invalid, invalid.clone());
+        assert!(rt.compiled().checked_state(&invalid).is_err());
     }
 }
 
@@ -201,7 +240,9 @@ fn compiled_checkpoint_equivalence_and_rejection_atomicity() {
         let mut bad = wire.clone();
         bad[field] = value;
         let state = runtime_state_from_json(&bad.to_string()).unwrap();
-        assert!(instance.restore(&state).is_err(), "{field}");
+        assert_ne!(state, instance.snapshot());
+        let error = instance.restore(&state).unwrap_err();
+        assert_eq!(plan.checked_state(&state).err(), Some(error), "{field}");
         assert_eq!(
             runtime_state_to_json(&instance.snapshot()).unwrap(),
             before,
@@ -225,6 +266,7 @@ fn compiled_checkpoint_equivalence_and_rejection_atomicity() {
         entries.pop();
         let found = entries.len();
         let state = runtime_state_from_json(&bad.to_string()).unwrap();
+        assert_ne!(state, instance.snapshot(), "{field}");
         assert_eq!(
             instance.restore(&state),
             Err(RestoreError::ShapeMismatch {

@@ -8,7 +8,6 @@
 //!     from_count, tick_once, weave, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE,
 //!     ZERO,
 //! };
-//! # fn value(runtime: &Runtime, path: &str) -> wyrd::Signal { let id = runtime.path_id(path).unwrap(); runtime.outbox().signals().iter().find(|s| s.path == id).unwrap().value }
 //!
 //! let weave = weave! {
 //!     id: "c05";
@@ -27,18 +26,20 @@
 //! }?;
 //! let mut runtime = Runtime::bind(weave, BindOpts::default())?;
 //! let axis = runtime.required_sense("axis")?;
+//! let pressed = runtime.required_output("pressed")?;
+//! let crossed = runtime.required_output("just_pressed")?;
 //! let mut host = ScriptedHost::new();
 //!
 //! host.push_frame([(axis, from_count(4))]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "pressed"), ZERO);
+//! assert_eq!(runtime.signal(pressed)?, ZERO);
 //! host.push_frame([(axis, from_count(5))]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "pressed"), ONE);
-//! assert_eq!(value(&runtime, "just_pressed"), ONE);
+//! assert_eq!(runtime.signal(pressed)?, ONE);
+//! assert_eq!(runtime.signal(crossed)?, ONE);
 //! host.push_frame([(axis, from_count(5))]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "just_pressed"), ZERO);
+//! assert_eq!(runtime.signal(crossed)?, ZERO);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

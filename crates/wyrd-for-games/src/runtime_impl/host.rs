@@ -15,6 +15,7 @@ use crate::runtime_impl::outbox::{Outbox, PortWriter};
 
 /// An outbox entry copied for later application by the host.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "signal-i32", derive(Eq))]
 #[non_exhaustive]
 pub enum HostCommand {
     /// Apply one `SignalOut` sample in its declared domain, including Bool or Count.

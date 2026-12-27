@@ -22,7 +22,7 @@ pub use error::{
     BindError, BindRestoreError, HandleError, PresetError, RecipeEndpoint, RecipeError,
     RecipeResolveError, RestoreError, ScenarioError,
 };
-pub use handles::{CmdId, HostPathId, KnotHandle, SenseId};
+pub use handles::{CmdId, HostPathId, KnotHandle, OutputHandle, SenseId};
 pub use host::{
     append_commands, outbox_to_commands, tick_once, Host, HostCommand, NullHost, ScriptedHost,
 };
@@ -43,6 +43,6 @@ pub use runtime_state::{
 pub use runtime_state::{runtime_state_from_ron, runtime_state_to_ron, RuntimeStateRonCodecError};
 pub use runtime_state::{
     RuntimePreset, RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport,
-    RUNTIME_STATE_FORMAT_VERSION,
+    StateRef, RUNTIME_STATE_FORMAT_VERSION,
 };
 pub use scenario::Scenario;

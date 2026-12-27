@@ -1,10 +1,10 @@
 //! # C04: Button cooldown
 //!
 //! Drive two signals from one press: `shot` for one frame and `cooling` for two.
+//! Resolve both outputs once so each frame reads their levels directly.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, TimerMode, ONE, ZERO};
-//! # fn value(runtime: &Runtime, path: &str) -> wyrd::Signal { let id = runtime.path_id(path).unwrap(); runtime.outbox().signals().iter().find(|s| s.path == id).unwrap().value }
 //!
 //! let weave = weave! {
 //!     id: "c04";
@@ -22,16 +22,18 @@
 //! }?;
 //! let mut runtime = Runtime::bind(weave, BindOpts::default())?;
 //! let button = runtime.required_sense("button")?;
+//! let shot = runtime.required_output("shot")?;
+//! let cooling = runtime.required_output("cooling")?;
 //! let mut host = ScriptedHost::new();
 //!
 //! host.push_frame([(button, ONE)]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "shot"), ONE);
-//! assert_eq!(value(&runtime, "cooling"), ONE);
+//! assert_eq!(runtime.signal(shot)?, ONE);
+//! assert_eq!(runtime.signal(cooling)?, ONE);
 //! host.push_frame([(button, ONE)]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "shot"), ZERO);
-//! assert_eq!(value(&runtime, "cooling"), ONE);
+//! assert_eq!(runtime.signal(shot)?, ZERO);
+//! assert_eq!(runtime.signal(cooling)?, ONE);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

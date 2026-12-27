@@ -7,7 +7,8 @@ use crate::runtime_impl::error::HandleError;
 use crate::runtime_impl::handles::{CmdId, HostPathId, SenseId};
 
 /// One `SignalOut` sample from a single settle pass.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "signal-i32", derive(Eq))]
 pub struct SignalOutSample {
     /// Runtime-local id of the host path.
     pub path: HostPathId,
@@ -16,7 +17,8 @@ pub struct SignalOutSample {
 }
 
 /// One `EmitCommand` entry retained under the frame's emit cap.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "signal-i32", derive(Eq))]
 pub struct Emit {
     /// Dense id for the interned `EmitCommand` name.
     pub cmd: CmdId,

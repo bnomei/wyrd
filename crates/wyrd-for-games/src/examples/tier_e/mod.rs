@@ -9,6 +9,7 @@
 //! | [E01: Dispatch a rescue crew](e01_rescue_dispatch) | Two instances of one pattern, an ordered choice and a tie rule |
 //! | [E02: Price a delivery](e02_delivery_table) | A table of overlapping conditions, including a penalty and a waiver |
 //! | [E03: Operate a lock](e03_canal_lock) | A timed response, an edge-triggered command and a checkpoint |
+//! | [E04: Preview a photo booth's next frame](e04_state_views) | Typed state views, staged effects and a retry from the last accepted frame |
 //!
 //! Each named `weave!` module exposes `weave()` for inspection, `bind()` for
 //! default limits and `bind_with(opts)` for explicit [`BindOpts`](crate::BindOpts).
@@ -48,3 +49,4 @@
 pub mod e01_rescue_dispatch;
 pub mod e02_delivery_table;
 pub mod e03_canal_lock;
+pub mod e04_state_views;

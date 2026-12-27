@@ -32,6 +32,63 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+#[cfg(feature = "declarations")]
+#[test]
+fn live_and_checked_views_allocate_nothing_even_when_traversing_every_queue() {
+    use std::hint::black_box;
+    wyrd::view! {
+        mod history {
+            tick;
+            signal(load): Count;
+            any(held(*)) -> pending;
+            previous(*) -> edges;
+            queue(*) -> rings;
+        }
+    }
+    let graph = wyrd::weave! {
+        id: "history";
+        knots {
+            source = KnotKind::signal_in(SignalDomain::Count);
+            echo = KnotKind::Delay { ticks: 17 };
+            edge = KnotKind::change();
+            output = KnotKind::signal_out("load", SignalDomain::Count);
+        }
+        threads { source.out -> echo.in; echo.out -> edge.in; echo.out -> output.in; }
+    }
+    .unwrap();
+    let mut rt = Runtime::bind(graph, BindOpts::default()).unwrap();
+    let input = rt.required_sense("source").unwrap();
+    let output = rt.required_output("load").unwrap();
+    let plan = rt.compiled();
+    let reader = history::bind(&plan).unwrap();
+    rt.begin_frame(HostTime { tick: 0 });
+    rt.loom();
+    let mut save = rt.snapshot();
+    let before = ALLOCATIONS.with(Cell::get);
+    for tick in 1..=100 {
+        rt.begin_frame(HostTime { tick });
+        rt.port_writer()
+            .set_sense(input, wyrd::from_count(tick as i32))
+            .unwrap();
+        rt.loom();
+        rt.snapshot_into(&mut save);
+        let now = reader.read(&rt).unwrap();
+        let saved = reader.read(plan.checked_state(&save).unwrap()).unwrap();
+        assert_eq!(now, saved);
+        assert_eq!(rt.signal(output).unwrap(), wyrd::from_count(now.load));
+        for (name, queue) in saved.rings.iter() {
+            black_box(name);
+            for value in queue.iter() {
+                black_box(value);
+            }
+        }
+        for edge in now.edges.iter() {
+            black_box(edge);
+        }
+    }
+    assert_eq!(ALLOCATIONS.with(Cell::get), before);
+}
+
 #[test]
 fn a_warm_choice_never_allocates() {
     let weave = Weave::compose("choice", |c| {

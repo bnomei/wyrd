@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Compile named `weave!` and `pattern!` modules for `wyrd-for-games`.
+//! Compile named `weave!`, `pattern!` and `view!` modules for `wyrd-for-games`.
 //!
 //! The macro resolves graph bindings and lowers expressions to `Composer`
 //! calls. Rust checks typed wires. The engine checks explicit catalog ports
@@ -9,6 +9,7 @@
 
 mod bindings;
 mod expression;
+mod view;
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser};
 use syn::{braced, Error, Expr, Ident, LitStr, Path, Result, Token, Visibility};
 
-/// Expand a declaration through the engine's `weave!` or `pattern!` wrapper.
+/// Expand a declaration through the engine's `weave!`, `pattern!` or `view!` wrapper.
 ///
 /// The wrapper supplies its `$crate` path so generated code also works when
 /// the caller renames the engine dependency.
@@ -88,12 +89,23 @@ struct Graph {
 
 fn declaration(input: ParseStream) -> Result<TokenStream> {
     let root: TokenTree = input.parse()?;
-    let pattern = input.parse::<Ident>()? == "pattern";
+    let kind: Ident = input.parse()?;
     let vis: Visibility = input.parse()?;
     input.parse::<Token![mod]>()?;
     let name: Ident = input.parse()?;
     let body;
     braced!(body in input);
+    if kind == "view" {
+        let items = view::View::parse(&body, None)?.standalone();
+        return Ok(quote! {
+            /// Typed state reader bound to an existing compiled plan.
+            #vis mod #name {
+                use #root::__private::api as __wyrd;
+                #items
+            }
+        });
+    }
+    let pattern = kind == "pattern";
     word(&body, "id")?;
     body.parse::<Token![:]>()?;
     let id: LitStr = body.parse()?;
@@ -119,10 +131,18 @@ fn declaration(input: ParseStream) -> Result<TokenStream> {
         &body,
         if pattern { "exports" } else { "threads" },
     )?)?;
+    let view = if starts(&body, "view") {
+        if !persistent {
+            return Err(body.error("a view requires a weave with `mode: persistent;`"));
+        }
+        Some(view::View::parse(&section(&body, "view")?, Some(&graph))?)
+    } else {
+        None
+    };
     let items = if pattern {
         graph.pattern_items()
     } else {
-        graph.weave_items()
+        graph.weave_items(view)
     };
     Ok(quote! {
         #[doc = ::core::concat!("Graph declaration `", #id, "`.")]

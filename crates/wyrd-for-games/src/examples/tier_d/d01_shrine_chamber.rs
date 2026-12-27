@@ -8,7 +8,6 @@
 //!     from_level, tick_once, weave, BindOpts, FlagPriority, KnotKind, Runtime, ScriptedHost,
 //!     SignalDomain, ONE, ZERO,
 //! };
-//! # fn value(runtime: &Runtime, path: &str) -> wyrd::Signal { let id = runtime.path_id(path).unwrap(); runtime.outbox().signals().iter().find(|s| s.path == id).unwrap().value }
 //!
 //! let weave = weave! {
 //!     id: "shrine-chamber";
@@ -56,6 +55,8 @@
 //! let relic = runtime.required_sense("relic_placed")?;
 //! let lever = runtime.required_sense("bridge_lever")?;
 //! let exit = runtime.required_sense("player_at_exit")?;
+//! let gate = runtime.required_output("shrine.gate.open")?;
+//! let bridge = runtime.required_output("shrine.bridge.target")?;
 //! let mut host = ScriptedHost::new();
 //!
 //! host.push_frame([
@@ -66,8 +67,8 @@
 //!     (exit, ZERO),
 //! ]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "shrine.gate.open"), ZERO);
-//! assert_eq!(value(&runtime, "shrine.bridge.target"), from_level(8.0));
+//! assert_eq!(runtime.signal(gate)?, ZERO);
+//! assert_eq!(runtime.signal(bridge)?, from_level(8.0));
 //!
 //! host.push_frame([
 //!     (crate_on_pad, ONE),
@@ -77,7 +78,7 @@
 //!     (exit, ZERO),
 //! ]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "shrine.gate.open"), ONE);
+//! assert_eq!(runtime.signal(gate)?, ONE);
 //! assert!(runtime.outbox().emits().is_empty());
 //!
 //! host.push_frame([
@@ -88,8 +89,8 @@
 //!     (exit, ONE),
 //! ]);
 //! tick_once(&mut host, &mut runtime)?;
-//! assert_eq!(value(&runtime, "shrine.gate.open"), ONE);
-//! assert_eq!(value(&runtime, "shrine.bridge.target"), ZERO);
+//! assert_eq!(runtime.signal(gate)?, ONE);
+//! assert_eq!(runtime.signal(bridge)?, ZERO);
 //! assert_eq!(runtime.outbox().emits().len(), 1);
 //!
 //! host.push_frame([

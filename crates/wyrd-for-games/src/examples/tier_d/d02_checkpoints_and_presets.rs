@@ -35,15 +35,16 @@
 //! let checkpoint = runtime.snapshot();
 //!
 //! let restored = Runtime::bind_restored(weave.clone(), BindOpts::default(), &checkpoint)?;
+//! let gate = restored.required_output("gate.open")?;
+//! assert_eq!(restored.signal(gate)?, ONE);
 //! assert!(restored.outbox().signals().is_empty());
-//! assert!(restored.inspect_checkpoint(&checkpoint)?.entries.iter().any(
-//!     |entry| matches!(entry, RuntimeStateEntry::Flag { knot, value: true } if knot == "gate")
-//! ));
+//! assert_eq!(restored.snapshot(), checkpoint);
 //!
 //! let mut preset = RuntimePreset::new();
 //! preset.push(RuntimePresetEntry::Flag { knot: "gate".into(), value: true });
 //! preset.push(RuntimePresetEntry::Counter { knot: "count".into(), value: 3 });
 //! let authored_start = Runtime::bind_with_preset(weave, BindOpts::default(), &preset)?;
+//! // Audit the preset once, before the first settle.
 //! assert!(authored_start.inspect_state().entries.iter().any(
 //!     |entry| matches!(entry, RuntimeStateEntry::Counter { knot, value: 3 } if knot == "count")
 //! ));
@@ -53,6 +54,8 @@
 //! A checkpoint resumes a run. A preset starts a new one with chosen values,
 //! here an open gate and a count of three. Presets cannot set delay buffers,
 //! timer cursors, edge history, or RNG stream positions.
+//! For repeated reads, select `count(count) -> total;` in a [`view!`](crate::view)
+//! instead of building a diagnostic report every frame.
 //!
 //! Next: enable `declarations` for Tier E, or return to the [`examples`](crate::examples) index.
 #![cfg_attr(

@@ -87,6 +87,24 @@ while sampling, applying effects, logging, building command vectors, running Bev
 any other game work. On the hottest path, iterate the runtime outbox directly; the convenient
 `outbox_to_commands` helper creates a new `Vec`.
 
+### Read levels and memory without building a report
+
+Use a persistent weave's `view` block or bind a standalone `view!` once per `CompiledWeave`.
+Binding resolves names, domains, delay offsets and group membership. Groups can allocate at
+bind. An undeclared view adds no table to the plan or runtime.
+
+Successful reads allocate nothing. A scalar or queue handle takes constant work. `any` stops
+at the first nonzero member, `min` visits every selected counter, and iterating a trace visits
+only the named edges or delays and the samples you consume. Delay queues expose two slices in
+playback order, so even a wrapped queue needs no copy. `inspect_state()` builds an owned
+report instead. Keep it for diagnostics that need every entry.
+
+Checking a save still validates the full checkpoint. Reuse `plan.checked_state(&save)?`
+across readers, or read the runtime directly after `restore`, which already ran the checks.
+For one level without macros, resolve `required_output` once and use `Runtime::signal`.
+Reading the outbox gives you ordered effects instead: a second settle appends to it and a
+restore empties it, even when a saved level is high.
+
 ## Numeric paths and constrained hosts
 
 `wyrd-for-games` supports either `signal-f32` or Q16 `signal-i32`. The latter is useful when the
@@ -103,7 +121,7 @@ and profile a representative graph on physical hardware.
 Run the checked behaviour first:
 
 ```bash
-cargo test -p wyrd-for-games --test zero_alloc_loom
+cargo test -p wyrd-for-games --features declarations --test zero_alloc_loom
 cargo test -p wyrd-for-games --doc --no-default-features \
   --features "std,signal-f32,serde-ron,serde-json,schema,declarations" --locked
 ```
@@ -122,6 +140,11 @@ cargo bench -p wyrd-for-games --bench bind
 cargo bench -p wyrd-for-games --features declarations --bench named_weave -- eval_100
 cargo bench -p wyrd-for-games --no-default-features \
   --features "std,signal-i32,declarations" --bench named_weave -- eval_100
+
+# Checkpoint and live reads, group size, output width and reader setup
+cargo bench -p wyrd-for-games --features declarations --bench state_views
+cargo bench -p wyrd-for-games --no-default-features \
+  --features "std,signal-i32,declarations" --bench state_views
 
 # Q16 behaviour on the target toolchain
 cargo bench -p wyrd-for-games --no-default-features --features "std,signal-i32"
@@ -150,6 +173,12 @@ and reads both outputs for every candidate. Divan reports time per batch and dec
 `build_table` constructs and validates the graph. `bind_precloned` binds an already built graph,
 while `build_and_bind_table` times the full `freight::bind()` call, including handle resolution.
 None of these setup costs enter `eval_100`. No row measures Rust compilation.
+
+`state_views` compares two reads per frame over 100 frames: the previous checkpoint and the
+live graph after settling. `ValidateOnly` keeps the frame loop but omits both projections;
+`validate_only` isolates a single checkpoint check. `Rollback` restores and replays the frame
+and compares full continuations. Separate cases measure group binding, traversal and one
+middle output among 1 to 32 paths.
 
 When a game is slow, measure host sampling and application beside `loom()`. A graph may be cheap
 while a spatial query, animation update, or command allocation dominates the actual frame.

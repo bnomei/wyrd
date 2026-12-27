@@ -9,7 +9,7 @@
 //! | [`tier_b`] | Reusable patterns and common stateful building blocks |
 //! | [`tier_c`] | Puzzle logic, numeric signals, commands, and typed wires |
 //! | [`tier_d`] | A chamber graph, host-owned effects, checkpoints, and presets |
-//! | `tier_e` | Named declarations, rule tables, and persistent graphs (feature `declarations`) |
+//! | `tier_e` | Named declarations, rule tables, persistent graphs, and state views (feature `declarations`) |
 //!
 //! Wyrd produces signals and command requests. Your game remains responsible for
 //! movement, collision, animation, scene changes, and persistence.

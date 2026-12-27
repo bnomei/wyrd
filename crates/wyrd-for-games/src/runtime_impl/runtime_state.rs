@@ -5,10 +5,15 @@
 //! port values, held senses, time and the random stream. [`Runtime::restore`]
 //! clears the outbox so the host cannot apply saved effects twice.
 
+#[cfg(feature = "declarations")]
+pub(crate) mod view;
+
 use crate::authoring::weave::Edge;
 use crate::foundation::Signal;
 use crate::foundation::{NumericPath, Seed};
-use crate::runtime_impl::bind::{KnotState, ResolvedKnot, Runtime};
+use crate::runtime_impl::bind::{
+    CompiledPlan, CompiledWeave, KnotState, ResolvedKnot, Runtime, MAX_PORTS,
+};
 use crate::runtime_impl::error::{BindRestoreError, RestoreError};
 use std::boxed::Box;
 use std::string::String;
@@ -91,7 +96,11 @@ pub const RUNTIME_STATE_FORMAT_VERSION: u32 = 2;
 /// The Rust layout is private, but its Serde representation is a versioned
 /// save contract. It contains no outbox effects: host-applied signals and
 /// commands are never replayed by a restore.
-#[derive(Clone, Debug)]
+///
+/// Equality compares every saved field, including the random stream and
+/// exact signal bits. Unlike report equality, it distinguishes signed zeros
+/// and treats identical NaN payloads as equal. It does not validate a save.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeState {
     version: u32,
     numeric_path: NumericPath,
@@ -113,6 +122,33 @@ struct RuntimeStateData {
     rng: u64,
 }
 
+impl PartialEq for RuntimeStateData {
+    fn eq(&self, other: &Self) -> bool {
+        fn words(values: &[Signal]) -> impl Iterator<Item = u32> + '_ {
+            values.iter().copied().map(signal_to_wire)
+        }
+        self.tick == other.tick
+            && self.phase == other.phase
+            && self.rng == other.rng
+            && self.knot_entries == other.knot_entries
+            && words(&self.sense_values).eq(words(&other.sense_values))
+            && words(&self.port_vals).eq(words(&other.port_vals))
+            && words(&self.delay_buf).eq(words(&other.delay_buf))
+            && self.knots.len() == other.knots.len()
+            && self.knots.iter().zip(&other.knots).all(|(a, b)| {
+                signal_to_wire(a.prev_in) == signal_to_wire(b.prev_in)
+                    && signal_to_wire(a.prev_dec) == signal_to_wire(b.prev_dec)
+                    && a.counter == b.counter
+                    && a.timer_left == b.timer_left
+                    && a.delay_head == b.delay_head
+                    && a.flag == b.flag
+                    && a.on_start_done == b.on_start_done
+            })
+    }
+}
+
+impl Eq for RuntimeStateData {}
+
 impl KnotState {
     /// Field order for `knot_entries` and restore diagnostics.
     const ARRAYS: [&'static str; 7] = [
@@ -126,15 +162,62 @@ impl KnotState {
     ];
 }
 
-/// Only the mutable state exposed by a named inspection report.
-struct ReportData<'a> {
+/// Read-only state of a live runtime or a checkpoint validated against its plan.
+///
+/// Pass `&runtime` directly to a declared reader. For a save, call
+/// [`CompiledWeave::checked_state`] once and share the returned borrow
+/// across readers. Neither operation advances the graph or replays effects.
+#[derive(Clone, Copy)]
+pub struct StateRef<'a> {
+    plan: &'a CompiledPlan,
     sense_values: &'a [Signal],
     knots: &'a [KnotState],
     delay_buf: &'a [Signal],
     tick: u64,
+    ports: Ports<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Ports<'a> {
+    Rows(&'a [Signal]),
+    Settled(&'a [Signal]),
+}
+
+impl<'a> From<&'a Runtime> for StateRef<'a> {
+    #[inline]
+    fn from(runtime: &'a Runtime) -> Self {
+        Self {
+            plan: &runtime.plan,
+            sense_values: &runtime.sense_values,
+            knots: &runtime.knots,
+            delay_buf: &runtime.delay_buf,
+            tick: runtime.tick,
+            ports: if runtime.ports_written {
+                Ports::Rows(&runtime.port_vals)
+            } else {
+                Ports::Settled(&runtime.values)
+            },
+        }
+    }
+}
+
+impl CompiledWeave {
+    /// Check a save using the same validation as [`Runtime::restore`].
+    /// Returns the same [`RestoreError`] without allocating or creating a runtime.
+    pub fn checked_state<'a>(
+        &'a self,
+        state: &'a RuntimeState,
+    ) -> Result<StateRef<'a>, RestoreError> {
+        self.plan.checked_state(state)
+    }
 }
 
 impl RuntimeState {
+    /// Host tick recorded in this save, independent of whether it is restorable.
+    pub const fn tick(&self) -> u64 {
+        self.data.tick
+    }
+
     /// Snapshot format version carried by this state.
     pub const fn format_version(&self) -> u32 {
         self.version
@@ -204,6 +287,7 @@ impl RuntimePreset {
 
 /// Owned, authored-name state entry for checkpoint auditing.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "signal-i32", derive(Eq))]
 pub enum RuntimeStateEntry {
     /// A held SignalIn value.
     Sense {
@@ -272,6 +356,7 @@ pub enum RuntimeStateEntry {
 /// Named values for inspection, not a restorable checkpoint. The report
 /// omits internal state such as the position in the random stream.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "signal-i32", derive(Eq))]
 pub struct RuntimeStateReport {
     /// Checkpoint format version.
     pub version: u32,
@@ -315,7 +400,6 @@ struct RuntimeStateWire<
     rng: u64,
 }
 
-#[cfg(feature = "serde")]
 fn signal_to_wire(value: Signal) -> u32 {
     #[cfg(feature = "signal-f32")]
     {
@@ -327,7 +411,6 @@ fn signal_to_wire(value: Signal) -> u32 {
     }
 }
 
-#[cfg(feature = "serde")]
 fn signal_from_wire(value: u32) -> Signal {
     #[cfg(feature = "signal-f32")]
     {
@@ -537,17 +620,7 @@ impl Runtime {
 
     /// Inspect the current runtime through stable authored names.
     pub fn inspect_state(&self) -> RuntimeStateReport {
-        self.inspect_data(
-            Self::state_format_version(),
-            NumericPath::compiled(),
-            self.runtime_fingerprint(),
-            ReportData {
-                sense_values: &self.sense_values,
-                knots: &self.knots,
-                delay_buf: &self.delay_buf,
-                tick: self.tick,
-            },
-        )
+        StateRef::from(self).report()
     }
 
     /// Validate and inspect a checkpoint without mutating this runtime.
@@ -555,19 +628,7 @@ impl Runtime {
         &self,
         state: &RuntimeState,
     ) -> Result<RuntimeStateReport, RestoreError> {
-        self.validate_checkpoint(state)?;
-        let data = &state.data;
-        Ok(self.inspect_data(
-            state.version,
-            state.numeric_path,
-            state.fingerprint,
-            ReportData {
-                sense_values: &data.sense_values,
-                knots: &data.knots,
-                delay_buf: &data.delay_buf,
-                tick: data.tick,
-            },
-        ))
+        Ok(self.plan.checked_state(state)?.report())
     }
     /// Bind a fresh runtime and restore a compatible checkpoint. Resolve new
     /// handles for this instance. The checkpoint supplies the random stream
@@ -676,7 +737,7 @@ impl Runtime {
     /// Returns [`RestoreError`] for an incompatible format, numeric path or
     /// executable fingerprint, an unsettled frame, or invalid state data.
     pub fn restore(&mut self, state: &RuntimeState) -> Result<(), RestoreError> {
-        self.validate_checkpoint(state)?;
+        self.plan.validate_checkpoint(state)?;
         self.sense_values.copy_from_slice(&state.data.sense_values);
         self.write_port_rows(&state.data.port_vals);
         self.knots.copy_from_slice(&state.data.knots);
@@ -688,6 +749,31 @@ impl Runtime {
         self.phase = state.data.phase;
         self.rng = state.data.rng;
         Ok(())
+    }
+
+    /// Format version emitted by [`Self::snapshot`].
+    pub const fn state_format_version() -> u32 {
+        RUNTIME_STATE_FORMAT_VERSION
+    }
+
+    /// Deterministic immutable compatibility fingerprint for this runtime.
+    pub const fn runtime_fingerprint(&self) -> u64 {
+        self.state_fingerprint
+    }
+}
+
+impl CompiledPlan {
+    fn checked_state<'a>(&'a self, state: &'a RuntimeState) -> Result<StateRef<'a>, RestoreError> {
+        self.validate_checkpoint(state)?;
+        let data = &state.data;
+        Ok(StateRef {
+            plan: self,
+            sense_values: &data.sense_values,
+            knots: &data.knots,
+            delay_buf: &data.delay_buf,
+            tick: data.tick,
+            ports: Ports::Rows(&data.port_vals),
+        })
     }
 
     fn validate_checkpoint(&self, state: &RuntimeState) -> Result<(), RestoreError> {
@@ -708,7 +794,7 @@ impl Runtime {
                 found: state.data.phase,
             });
         }
-        let expected = self.runtime_fingerprint();
+        let expected = self.state_fingerprint;
         if state.fingerprint != expected {
             return Err(RestoreError::FingerprintMismatch {
                 expected,
@@ -744,31 +830,21 @@ impl Runtime {
         Ok(())
     }
 
-    /// Format version emitted by [`Self::snapshot`].
-    pub const fn state_format_version() -> u32 {
-        RUNTIME_STATE_FORMAT_VERSION
-    }
-
-    /// Deterministic immutable compatibility fingerprint for this runtime.
-    pub const fn runtime_fingerprint(&self) -> u64 {
-        self.state_fingerprint
-    }
-
     fn validate_snapshot_shapes(&self, data: &RuntimeStateData) -> Result<(), RestoreError> {
+        check_len("sense_values", self.knots.len(), data.sense_values.len())?;
         check_len(
-            "sense_values",
-            self.sense_values.len(),
-            data.sense_values.len(),
+            "port_vals",
+            self.knots.len() * MAX_PORTS,
+            data.port_vals.len(),
         )?;
-        check_len("port_vals", self.port_vals.len(), data.port_vals.len())?;
         for (field, entries) in KnotState::ARRAYS.into_iter().zip(data.knot_entries) {
             check_len(field, self.knots.len(), entries)?;
         }
-        check_len("delay_buf", self.delay_buf.len(), data.delay_buf.len())?;
+        check_len("delay_buf", self.delay_buffer_len, data.delay_buf.len())?;
         if data.rng == 0 {
             return Err(RestoreError::InvalidRng);
         }
-        for (knot, resolved) in self.plan.knots.iter().enumerate() {
+        for (knot, resolved) in self.knots.iter().enumerate() {
             if let crate::foundation::KnotKind::Timer { ticks, .. } = resolved.kind {
                 let remaining = data.knots[knot].timer_left;
                 if remaining > ticks {
@@ -825,91 +901,91 @@ impl Runtime {
         Ok(())
     }
 
-    fn inspect_data(
-        &self,
-        version: u32,
-        numeric_path: NumericPath,
-        fingerprint: u64,
-        data: ReportData<'_>,
-    ) -> RuntimeStateReport {
-        use crate::foundation::KnotKind;
-        use crate::runtime_impl::kind_tag::KindTag;
-        // Reports visit knots by name. Scheduled steps carry the offsets
-        // assigned in authored knot order for the checkpoint's delay buffer.
-        let mut delay_offsets = alloc::vec![0; self.plan.knots.len()];
-        for step in &self.plan.schedule.steps {
-            if let KindTag::Delay { offset, .. } = step.tag {
-                delay_offsets[usize::from(step.kid)] = usize::from(offset);
+    // Rings are laid out in authored order but reports and named traces use
+    // lexical order. Only those callers need the full offset table.
+    fn delay_offsets(&self) -> Vec<u16> {
+        let mut offsets = alloc::vec![0; self.knots.len()];
+        for step in &self.schedule.steps {
+            if let crate::runtime_impl::kind_tag::KindTag::Delay { offset, .. } = step.tag {
+                offsets[usize::from(step.kid)] = offset;
             }
         }
+        offsets
+    }
+}
+
+impl<'a> StateRef<'a> {
+    #[inline]
+    pub(super) fn signal(&self, output: super::handles::OutputSlot) -> Signal {
+        match self.ports {
+            Ports::Rows(rows) => rows[usize::from(output.knot) * MAX_PORTS],
+            Ports::Settled(values) => values[output.slot as usize],
+        }
+    }
+
+    fn delay_slices(&self, knot: usize, offset: u16, len: u16) -> (&'a [Signal], &'a [Signal]) {
+        let start = usize::from(offset);
+        let head = usize::from(self.knots[knot].delay_head);
+        let (before, after) = self.delay_buf[start..start + usize::from(len)].split_at(head);
+        (after, before)
+    }
+
+    fn report(&self) -> RuntimeStateReport {
+        use crate::foundation::KnotKind;
+        let delay_offsets = self.plan.delay_offsets();
         let mut entries = Vec::new();
         for (name, id) in &self.plan.name_to_id {
             let i = usize::from(*id);
             match &self.plan.knots[i].kind {
                 KnotKind::SignalIn { .. } => entries.push(RuntimeStateEntry::Sense {
                     knot: name.clone(),
-                    value: data.sense_values[i],
+                    value: self.sense_values[i],
                 }),
                 KnotKind::Flag { .. } => entries.push(RuntimeStateEntry::Flag {
                     knot: name.clone(),
-                    value: data.knots[i].flag,
+                    value: self.knots[i].flag,
                 }),
                 KnotKind::Counter => entries.push(RuntimeStateEntry::Counter {
                     knot: name.clone(),
-                    value: data.knots[i].counter,
+                    value: self.knots[i].counter,
                 }),
                 KnotKind::Timer { .. } => entries.push(RuntimeStateEntry::Timer {
                     knot: name.clone(),
-                    remaining: data.knots[i].timer_left,
+                    remaining: self.knots[i].timer_left,
                 }),
                 KnotKind::Delay { ticks } => {
-                    let offset = delay_offsets[i];
-                    let len = usize::from(*ticks);
-                    let head = usize::from(data.knots[i].delay_head);
-                    let values = if len == 0 {
-                        Vec::new()
-                    } else {
-                        let (before, after) = data.delay_buf[offset..offset + len].split_at(head);
-                        let mut values = Vec::with_capacity(len);
-                        values.extend_from_slice(after);
-                        values.extend_from_slice(before);
-                        values
-                    };
+                    let (front, back) = self.delay_slices(i, delay_offsets[i], *ticks);
                     entries.push(RuntimeStateEntry::Delay {
                         knot: name.clone(),
                         len: *ticks,
-                        head: data.knots[i].delay_head,
-                        values,
+                        head: self.knots[i].delay_head,
+                        values: [front, back].concat(),
                     });
                 }
                 KnotKind::OnStart => entries.push(RuntimeStateEntry::OnStart {
                     knot: name.clone(),
-                    completed: data.knots[i].on_start_done,
+                    completed: self.knots[i].on_start_done,
                 }),
                 KnotKind::Random { .. } => {
-                    #[cfg(feature = "signal-f32")]
-                    let last_sample = f32::from_bits(data.knots[i].counter as u32);
-                    #[cfg(feature = "signal-i32")]
-                    let last_sample = data.knots[i].counter;
                     entries.push(RuntimeStateEntry::Random {
                         knot: name.clone(),
-                        last_sample,
+                        last_sample: signal_from_wire(self.knots[i].counter as u32),
                         stream_is_opaque: true,
                     });
                 }
                 KnotKind::RisingFromZero | KnotKind::FallingToZero | KnotKind::Change => entries
                     .push(RuntimeStateEntry::Edge {
                         knot: name.clone(),
-                        previous: data.knots[i].prev_in,
+                        previous: self.knots[i].prev_in,
                     }),
                 _ => {}
             }
         }
         RuntimeStateReport {
-            version,
-            numeric_path,
-            fingerprint,
-            tick: data.tick,
+            version: RUNTIME_STATE_FORMAT_VERSION,
+            numeric_path: NumericPath::compiled(),
+            fingerprint: self.plan.state_fingerprint,
+            tick: self.tick,
             entries,
         }
     }
@@ -1283,6 +1359,16 @@ mod tests {
             runtime.restore(&state),
             Err(RestoreError::ShapeMismatch {
                 field: "sense_values",
+                ..
+            })
+        ));
+
+        let mut state = runtime.snapshot();
+        state.data.port_vals.pop();
+        assert!(matches!(
+            runtime.compiled().checked_state(&state),
+            Err(RestoreError::ShapeMismatch {
+                field: "port_vals",
                 ..
             })
         ));

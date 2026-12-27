@@ -1,15 +1,36 @@
 //! Generate typed pattern wires and host bindings for named weaves.
 //!
 //! `eval` reads value slots immediately after settling. Persistent `signals`
-//! reads ports through knot handles so it also sees restored values.
+//! uses output handles so it also sees restored levels.
 
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 
-use super::{Field, Graph, TokenStream};
+use super::{view::View, Field, Graph, Ident, TokenStream};
+
+/// Only Wyrd knows whether a raw signal can contain NaN. Never test its
+/// feature flags in the crate that invokes the declaration.
+pub(super) fn host_struct(item: TokenStream, has_signal: bool) -> TokenStream {
+    let item = quote!(#[derive(Clone, Copy, Debug, PartialEq)] #item);
+    if has_signal {
+        quote!(__wyrd::__derive_signal_eq! { #item })
+    } else {
+        quote!(#[derive(Eq)] #item)
+    }
+}
+
+pub(super) fn decode(domain: &Ident, signal: TokenStream) -> TokenStream {
+    if domain == "Bool" {
+        quote!(__wyrd::is_truthy(#signal))
+    } else if domain == "Count" {
+        quote!(#signal as i32)
+    } else {
+        signal
+    }
+}
 
 impl Field {
-    fn host_field(&self) -> TokenStream {
+    pub(super) fn host_field(&self) -> TokenStream {
         let name = &self.name;
         let (ty, doc) = if self.domain == "Bool" {
             (quote!(bool), "Boolean encoded as the graph's zero or one.")
@@ -66,10 +87,26 @@ impl Graph {
         }
     }
 
-    pub(super) fn weave_items(&self) -> TokenStream {
+    pub(super) fn weave_items(&self, view: Option<View>) -> TokenStream {
         let body = &self.statements;
-        let senses = self.senses.iter().map(Field::host_field);
-        let signals = self.outputs.iter().map(Field::host_field);
+        let host = |name: Ident, doc: &str, fields: &[Field]| {
+            let members = fields.iter().map(Field::host_field);
+            host_struct(
+                quote!(#[doc = #doc] pub struct #name { #(#members,)* }),
+                fields.iter().any(|f| f.domain == "Level"),
+            )
+        };
+        let senses = host(
+            format_ident!("Senses"),
+            "A complete sample of host facts.",
+            &self.senses,
+        );
+        let signals = host(
+            format_ident!("Signals"),
+            "Typed values of the declared signal paths.",
+            &self.outputs,
+        );
+        let (view_items, view_field, resolve_view) = view.map(View::inline).unwrap_or_default();
         // Senses are the first knots in declaration order. Group only adjacent
         // fields so an invalid level leaves every later sense untouched.
         let mut names = Vec::new();
@@ -101,17 +138,11 @@ impl Graph {
             .enumerate()
             .map(|(i, Field { name, domain })| {
                 let signal = if self.persistent {
-                    quote!(self.runtime.signal_input(self.__signals[#i])?)
+                    quote!(self.runtime.signal(self.__signals[#i])?)
                 } else {
                     quote!(__signals[#i])
                 };
-                let value = if domain == "Bool" {
-                    quote!(__wyrd::is_truthy(#signal))
-                } else if domain == "Count" {
-                    quote!(#signal as i32)
-                } else {
-                    signal
-                };
+                let value = decode(domain, signal);
                 quote!(#name: #value)
             });
         let sense_count = self.senses.len();
@@ -119,8 +150,8 @@ impl Graph {
         let signal_names = self.outputs.iter().map(|f| super::output_id(&f.name));
         let (signals_type, resolve_signals) = if self.persistent {
             (
-                quote!([__wyrd::runtime::KnotHandle; #signal_count]),
-                quote!([#(runtime.required_knot(#signal_names)?),*]),
+                quote!([__wyrd::OutputHandle; #signal_count]),
+                quote!([#(runtime.required_sink(#signal_names)?),*]),
             )
         } else {
             (
@@ -176,17 +207,15 @@ impl Graph {
             }
         };
         quote! {
-            /// A complete sample of host facts.
-            #[derive(Clone, Copy, Debug, PartialEq)]
-            pub struct Senses { #(#senses,)* }
-            /// Typed values of the declared signal paths.
-            #[derive(Clone, Copy, Debug, PartialEq)]
-            pub struct Signals { #(#signals,)* }
+            #senses
+            #signals
+            #view_items
             /// A reusable runtime with its input blocks and outputs resolved at bind.
             pub struct Bound {
                 runtime: __wyrd::Runtime,
                 #blocks
                 __signals: #signals_type,
+                #view_field
             }
 
             /// Build the graph for inspection or budget checks without binding a runtime.
@@ -212,6 +241,7 @@ impl Graph {
                 Ok(Bound {
                     #resolve
                     __signals: #resolve_signals,
+                    #resolve_view
                     runtime,
                 })
             }

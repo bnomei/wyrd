@@ -9,12 +9,14 @@ starts with the reader's job, while rustdoc and the source remain the exact API 
   complete `SignalIn` → `SignalOut` path.
 - [Evaluate several candidates on one tick](../README.md#evaluate-several-candidates-on-one-tick)
   to see how `last` distinguishes a zero override from a missing match.
+- [Read a frame without advancing it](../README.md#read-a-frame-without-advancing-it)
+  to select current levels and knot memory without scanning a report.
 - Read [vision and scope](concepts/vision-and-scope.md) when you need to decide what belongs in a
   Weave, what remains host-owned, and how local puzzle machines participate in a larger game.
 - Follow the [`wyrd::examples`](https://docs.rs/wyrd-for-games/latest/wyrd/examples/) tiers for
   executable lessons covering latches, timers, counters, triggers, mover targets, and
   chamber-scale composition. Enable `declarations` for [Tier E](../crates/wyrd-for-games/src/examples/tier_e/),
-  which covers named patterns, ordered rules, data tables and persistent graphs.
+  which covers named patterns, ordered rules, data tables, persistent graphs and state views.
 - Read the [performance model](concepts/performance-model.md) before setting graph budgets or
   optimizing a per-frame integration.
 

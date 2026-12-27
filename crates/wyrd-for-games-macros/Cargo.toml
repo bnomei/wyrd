@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Compile named weave! and pattern! declarations for wyrd-for-games"
+description = "Compile named weave!, pattern! and view! declarations for wyrd-for-games"
 
 [lib]
 proc-macro = true

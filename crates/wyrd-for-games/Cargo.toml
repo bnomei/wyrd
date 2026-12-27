@@ -78,6 +78,12 @@ required-features = ["declarations"]
 harness = false
 
 [[bench]]
+name = "state_views"
+path = "benches/state_views.rs"
+required-features = ["declarations"]
+harness = false
+
+[[bench]]
 name = "settle_iso"
 path = "benches/settle_iso.rs"
 harness = false

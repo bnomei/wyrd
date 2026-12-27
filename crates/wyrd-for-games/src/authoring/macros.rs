@@ -1,7 +1,102 @@
-//! Entry points for [`pattern!`](crate::pattern) and [`weave!`](crate::weave).
+//! Entry points for [`pattern!`](crate::pattern), [`weave!`](crate::weave) and [`view!`](crate::view).
 //!
 //! Named modules require `declarations`. The expression forms build a
 //! pattern or weave directly, without the procedural macro dependency.
+
+/// Declare a typed, read-only projection of an existing [`CompiledWeave`](crate::CompiledWeave).
+///
+/// Enable `declarations`. Call the generated module's `bind(&plan)` once,
+/// then `reader.read(&runtime)` or `reader.read(checked_state)` for any
+/// instance or checked checkpoint of that plan. Reading does not advance the
+/// graph, restore state or consume outputs.
+///
+/// Write `tick;` or `selector(name) -> field;`. An identifier doubles as the
+/// default field name. Exact string names and `_` need an explicit field name.
+/// Each `_` adds a borrowed string to `Names`, passed as a second argument to
+/// `bind`. The reader does not retain those strings.
+///
+/// `held`, `signal` and `sink` require `: Bool`, `: Count` or `: Level` for
+/// `bool`, `i32` or raw [`Signal`](crate::Signal). A new sample updates held
+/// inputs immediately. Outputs keep their previous levels until the next settle.
+///
+/// | Selector | What it reads |
+/// | --- | --- |
+/// | `tick` | Last host tick (`u64`), not the number of settles |
+/// | `held(x)` | Current `SignalIn` value |
+/// | `signal(x)` / `sink(x)` | `SignalOut` by unique host path / by authored knot name |
+/// | `latched(x)` / `completed(x)` | Stored flag / whether `OnStart` fired (`bool`) |
+/// | `count(x)` | Exact counter memory (`i32`), even if the output rounds on f32 |
+/// | `remaining(x)` | Timer ticks left (`u16`), possibly zero on the last active frame |
+/// | `previous(x)` / `last_sample(x)` | Edge detector's last input / random knot's cached draw (`Signal`) |
+/// | `queue(x)` | Delay samples in playback order, next output first |
+///
+/// Group selectors require aliases and include all matching knots in the plan.
+/// `any(held(*))` and `any(previous(*))` test for nonzero values, returning
+/// `false` for empty groups. `min(count(*))` returns `None` without counters.
+/// `previous(*)` and `queue(*)` iterate by knot name. Queues and both named
+/// traces borrow the reader and source; other fields are copied.
+///
+/// Binding rejects missing or ambiguous names, wrong knot kinds and domain
+/// mismatches. Rebind after recompiling, even with an identical fingerprint.
+/// Reads allocate nothing. Validate a checkpoint once with
+/// [`checked_state`](crate::CompiledWeave::checked_state) before reading it.
+///
+/// ```
+/// # #[cfg(feature = "declarations")] {
+/// wyrd::view! {
+///     mod sample {
+///         tick;
+///         held(enabled): Bool;
+///         signal("output.active") -> active: Bool;
+///         remaining(_) -> left;
+///     }
+/// }
+/// # let graph = wyrd::Weave::compose("pulse", |c| {
+/// #     let input = c.bool_input("enabled")?;
+/// #     let output = c.pulse_hold("cooldown", 3, &input)?;
+/// #     c.signal_out("lamp", "output.active", &output)?;
+/// #     Ok(())
+/// # }).unwrap();
+/// # let mut runtime = wyrd::Runtime::bind(graph, Default::default()).unwrap();
+/// # let enabled = runtime.required_sense("enabled").unwrap();
+/// # runtime.begin_frame(wyrd::HostTime { tick: 8 });
+/// # runtime.port_writer().set_sense(enabled, wyrd::ONE).unwrap();
+/// # runtime.loom();
+/// # let save = runtime.snapshot();
+/// let plan = runtime.compiled();
+/// let reader = sample::bind(&plan, sample::Names { left: "cooldown" }).unwrap();
+/// let saved = reader.read(plan.checked_state(&save).unwrap()).unwrap();
+/// assert_eq!(saved, reader.read(&runtime).unwrap());
+/// assert_eq!((saved.tick, saved.enabled, saved.active, saved.left), (8, true, true, 2));
+/// # }
+/// ```
+#[macro_export]
+macro_rules! view {
+    { $vis:vis mod $name:ident { $($body:tt)* } } => {
+        $crate::__declare! { $crate view $vis mod $name { $($body)* } }
+    };
+}
+
+// A dependency's features aren't visible to `cfg` in its caller. Choose the
+// derive here so declarations containing raw signals implement Eq only on Q16.
+#[cfg(all(feature = "declarations", feature = "signal-i32"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __derive_signal_eq {
+    ($item:item) => {
+        #[derive(Eq)]
+        $item
+    };
+}
+
+#[cfg(all(feature = "declarations", not(feature = "signal-i32")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __derive_signal_eq {
+    ($item:item) => {
+        $item
+    };
+}
 
 /// Declares a reusable graph fragment.
 ///
@@ -194,6 +289,13 @@ macro_rules! __pattern_expand {
 /// Persistent graphs expose `sample`, `loom` and `signals` instead. Connect
 /// explicit `KnotKind` ports in `threads` and apply commands from the outbox
 /// before the next sample clears it.
+///
+/// After `threads`, a persistent weave may declare `view { ... }` to read
+/// state with `bound.view()` and inspect a checkpoint with `bound.view_at(&save)`.
+/// Use the selectors of [`view!`](crate::view) with identifiers only: `held`
+/// names a sense and `signal` a declared output, both with inferred domains.
+/// Other named selectors refer to explicit catalog knots; `sink` still needs
+/// a domain. Binding checks knot kinds without changing the graph.
 ///
 /// # Expression form
 ///

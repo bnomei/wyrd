@@ -69,4 +69,4 @@
 //! }
 //! ```
 //!
-//! Return to the [examples index](crate::examples).
+//! Next: [E04: Preview a photo booth's next frame](super::e04_state_views).

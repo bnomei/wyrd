@@ -80,6 +80,34 @@ Bind prepares the schedule and reserves the outbox. One `begin_frame` and
 through `SignalOut`: inspecting a deferred choice intermediate with
 `get_port_checked` can allocate a temporary buffer.
 
+## Read current or saved state
+
+Use the outbox for ordered effects. For one current level, resolve
+`runtime.required_output(path)?` once and call `runtime.signal(handle)?`.
+If several outputs share the path, use `required_sink(knot_name)` instead.
+In-place restore preserves handles and restores levels even though it clears the outbox.
+
+With `declarations`, a persistent `weave!` can add `view { tick; signal(open);
+remaining(hold) -> left; }` after `threads`. Use `bound.view()?` for the live frame
+and `bound.view_at(&save)?` for a checkpoint. For a composed or loaded graph,
+declare a separate reader:
+
+```rust
+wyrd::view! {
+    mod gate {
+        tick;
+        signal(open): Bool;
+        remaining(hold) -> left;
+    }
+}
+```
+
+Call `gate::bind(&plan)?` once, then `reader.read(&runtime)?` on any instance of
+that compiled plan. To inspect a save with several readers, pass the result of
+`plan.checked_state(&save)?` to each. Rebind only when you recompile the plan.
+These reads neither allocate nor advance the graph. Keep `inspect_state()` for
+an owned diagnostic report with all the names.
+
 ## Stability and continuation snapshots
 
 Wyrd 0.10 is pre-1.0. Minor 0.x releases may make breaking public-API changes;
@@ -90,7 +118,9 @@ required correction.
 runtime deterministically. `Runtime::restore` validates the snapshot format,
 numeric path, executable fingerprint, and buffer shape before changing
 the runtime. Use `Runtime::snapshot_into` when repeated captures should reuse
-owned buffers.
+owned buffers. Compare two `RuntimeState` values directly for exact continuation
+equality, including hidden random state and signal bits. Equal views only mean
+that the selected fields agree.
 
 `RuntimeState` is opaque in Rust but serializable through the optional `serde`
 feature as Wyrd's versioned checkpoint contract. Capture it after `loom` and
@@ -110,7 +140,7 @@ named lesson is human-readable Rustdoc backed by a complete, compile-checked doc
 combines host-owned observations into a latched gate, continuous mover target, and edge-triggered
 room-transition request. With `declarations`,
 [Tier E](https://docs.rs/wyrd-for-games/latest/wyrd/examples/tier_e/) shows how to reuse a route
-pattern, price deliveries from a table, and restore a timed lock without repeating its command.
+pattern, price deliveries from a table, restore a timed lock and retry a frame using state views.
 
 ```bash
 cargo test -p wyrd-for-games --doc --no-default-features \

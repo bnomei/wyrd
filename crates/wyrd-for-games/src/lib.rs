@@ -7,8 +7,9 @@
 //! Use [`weave!`] for a complete graph or [`pattern!`] for a reusable fragment.
 //! Enable `declarations` for named modules with typed inputs and outputs. Bind
 //! once and call `eval` for each independent candidate, or choose `mode: persistent;`
-//! to carry state across frames. Use [`Weave::compose`] when host data determines
-//! the graph's shape at run time.
+//! to carry state across frames. A `view` block selects state and signal levels
+//! without advancing the graph. For graphs built with [`Weave::compose`] or
+//! loaded from data, declare a separate `view!` and bind it to the compiled plan.
 //!
 //! The crate root re-exports common types from [`core`], [`graph`] and
 //! [`runtime`]. The implementation modules are private:
@@ -40,7 +41,9 @@ pub use wyrd_for_games_macros::__declare;
 #[macro_export]
 macro_rules! __declare {
     ($($input:tt)*) => {
-        compile_error!("named weave! and pattern! modules require the `declarations` feature");
+        compile_error!(
+            "named weave!, pattern! and view! modules require the `declarations` feature"
+        );
     };
 }
 
@@ -49,6 +52,8 @@ macro_rules! __declare {
 #[doc(hidden)]
 pub mod __private {
     pub use crate as api;
+    #[cfg(feature = "declarations")]
+    pub use crate::runtime_impl::runtime_state::view::{Selector, ViewLayout};
     #[cfg(feature = "declarations")]
     pub use crate::runtime_impl::{Evaluation, SenseBlock};
     pub use crate::std::string::String;
@@ -71,9 +76,9 @@ pub mod core {
 
     pub use crate::foundation::signal_ops;
     pub use crate::foundation::{
-        from_count, from_level, is_truthy, port_domain, port_slot, ports_of, CalcOp, CompareOp,
-        FlagPriority, HostTime, KnotId, KnotKind, NumericPath, PortDir, PortDomain, PortInfo,
-        PortSlot, Seed, Signal, SignalDomain, ThreadId, TimerMode, ONE, ZERO,
+        from_bool, from_count, from_level, is_truthy, port_domain, port_slot, ports_of, CalcOp,
+        CompareOp, FlagPriority, HostTime, KnotId, KnotKind, NumericPath, PortDir, PortDomain,
+        PortInfo, PortSlot, Seed, Signal, SignalDomain, ThreadId, TimerMode, ONE, ZERO,
     };
 }
 
@@ -111,23 +116,27 @@ pub mod runtime {
     //!
     //! Resolve names once per [`Runtime`] and reuse the handles across frames.
     //! [`Runtime::restore`] preserves them; a new instance of the same
-    //! [`CompiledWeave`] needs its own handles.
+    //! [`CompiledWeave`] needs its own handles. Declared view readers can be
+    //! shared by all instances of a plan, including its clones.
 
+    #[cfg(feature = "declarations")]
+    pub use crate::runtime_impl::runtime_state::view::{DelayQueue, Edges, Queues, ViewError};
     pub use crate::runtime_impl::{
         append_commands, outbox_to_commands, tick_once, BindError, BindOpts, BindRestoreError,
         CmdId, CompileOpts, CompiledWeave, Emit, HandleError, Host, HostCommand, HostPathId,
-        KnotHandle, NullHost, Outbox, PortWriter, PresetError, Recipe, RecipeEndpoint, RecipeError,
-        RecipeInstance, RecipeResolveError, RestoreError, Runtime, RuntimePreset,
-        RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport, Scenario,
-        ScenarioError, ScriptedHost, SenseId, SignalOutSample, RUNTIME_STATE_FORMAT_VERSION,
+        KnotHandle, NullHost, Outbox, OutputHandle, PortWriter, PresetError, Recipe,
+        RecipeEndpoint, RecipeError, RecipeInstance, RecipeResolveError, RestoreError, Runtime,
+        RuntimePreset, RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport,
+        Scenario, ScenarioError, ScriptedHost, SenseId, SignalOutSample, StateRef,
+        RUNTIME_STATE_FORMAT_VERSION,
     };
 }
 
 pub use foundation::signal_ops;
 pub use foundation::{
-    from_count, from_level, is_truthy, port_domain, port_slot, ports_of, CalcOp, CompareOp,
-    FlagPriority, HostTime, KnotId, KnotKind, NumericPath, PortDir, PortDomain, PortInfo, PortSlot,
-    Seed, Signal, SignalDomain, ThreadId, TimerMode, ONE, ZERO,
+    from_bool, from_count, from_level, is_truthy, port_domain, port_slot, ports_of, CalcOp,
+    CompareOp, FlagPriority, HostTime, KnotId, KnotKind, NumericPath, PortDir, PortDomain,
+    PortInfo, PortSlot, Seed, Signal, SignalDomain, ThreadId, TimerMode, ONE, ZERO,
 };
 
 pub use authoring::{
@@ -155,12 +164,15 @@ pub use runtime_impl::{
     runtime_state_from_json, runtime_state_to_json, RuntimeStateJsonCodecError,
 };
 
+#[cfg(feature = "declarations")]
+pub use runtime::{DelayQueue, Edges, Queues, ViewError};
+
 pub use runtime_impl::{
     append_commands, outbox_to_commands, tick_once, BindError, BindOpts, BindRestoreError, CmdId,
     CompileOpts, CompiledWeave, Emit, EmitCommandManifest, HandleError, Host, HostCommand,
-    HostPathId, NullHost, Outbox, PortWriter, PresetError, Recipe, RecipeEndpoint, RecipeError,
-    RecipeInstance, RecipeManifest, RecipeResolveError, RestoreError, Runtime, RuntimePreset,
-    RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport, Scenario,
-    ScenarioError, ScriptedHost, SenseId, SignalInManifest, SignalOutManifest, SignalOutSample,
-    RUNTIME_STATE_FORMAT_VERSION,
+    HostPathId, NullHost, Outbox, OutputHandle, PortWriter, PresetError, Recipe, RecipeEndpoint,
+    RecipeError, RecipeInstance, RecipeManifest, RecipeResolveError, RestoreError, Runtime,
+    RuntimePreset, RuntimePresetEntry, RuntimeState, RuntimeStateEntry, RuntimeStateReport,
+    Scenario, ScenarioError, ScriptedHost, SenseId, SignalInManifest, SignalOutManifest,
+    SignalOutSample, StateRef, RUNTIME_STATE_FORMAT_VERSION,
 };

@@ -115,7 +115,22 @@ fn manifest_is_derived_from_topology_in_stable_order() {
 
 #[test]
 fn recipe_ports_resolve_all_named_endpoint_kinds_and_can_be_split() {
-    let instance = DoorRecipe::bind().expect("recipe should bind");
+    let mut instance = DoorRecipe::bind().expect("recipe should bind");
+    instance
+        .runtime_mut()
+        .begin_frame(wyrd::HostTime { tick: 17 });
+    let (ports, runtime) = instance.split_mut();
+    assert_eq!(runtime.tick(), 17);
+    runtime
+        .port_writer()
+        .set_sense(ports.plate, wyrd::from_bool(true))
+        .unwrap();
+    runtime.loom();
+    assert_eq!(runtime.outbox().signals()[0].path, ports.door);
+    assert_eq!(runtime.outbox().signals()[0].value, wyrd::ONE);
+    assert_eq!(wyrd::core::from_bool(false), wyrd::ZERO);
+    #[cfg(feature = "signal-i32")]
+    assert_ne!(wyrd::from_bool(true), wyrd::from_count(1));
     let (runtime, ports) = instance.into_parts();
 
     assert_eq!(runtime.required_sense("plate").unwrap(), ports.plate);

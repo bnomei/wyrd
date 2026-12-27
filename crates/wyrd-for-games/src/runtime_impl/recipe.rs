@@ -7,7 +7,7 @@ use std::vec::Vec;
 use crate::authoring::{BuildError, KnotDef, Weave, WeaveDef};
 use crate::foundation::{KnotKind, NumericPath, SignalDomain};
 use crate::runtime_impl::error::{RecipeError, RecipeResolveError};
-use crate::runtime_impl::{BindOpts, PortWriter, Runtime};
+use crate::runtime_impl::{BindOpts, Runtime};
 
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
@@ -74,9 +74,10 @@ impl<R: Recipe> RecipeInstance<R> {
         &self.ports
     }
 
-    pub(crate) fn port_writer_with_ports(&mut self) -> (&R::Ports, PortWriter<'_>) {
-        let Self { runtime, ports } = self;
-        (ports, runtime.port_writer())
+    /// Borrow the handles while sampling or advancing their runtime.
+    /// This neither starts a frame nor copies the port bundle.
+    pub fn split_mut(&mut self) -> (&R::Ports, &mut Runtime) {
+        (&self.ports, &mut self.runtime)
     }
 
     /// Split this instance into its runtime and typed ports.

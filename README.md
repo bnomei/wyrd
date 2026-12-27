@@ -56,6 +56,7 @@ That keeps a puzzle rule portable between engines and makes world ownership expl
 
 - Start with a single signal path in the [quickstart](#quickstart).
 - [Evaluate several candidates on one tick](#evaluate-several-candidates-on-one-tick) with a named `weave!`.
+- [Read a frame without advancing it](#read-a-frame-without-advancing-it) with a state view.
 - Learn the intended scope, multi-room handoff, and the Zelda-/Game Builder Garage-inspired
   composition model in the [vision and scope guide](docs/concepts/vision-and-scope.md).
 - Choose a tested puzzle shape—including the chamber-scale capstone—in the
@@ -122,21 +123,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     }?;
 
     let mut runtime = Runtime::bind(weave, BindOpts::default())?;
-    let source = runtime.sense_id("source").expect("validated SignalIn");
-    let output = runtime
-        .path_id("debug.inverted")
-        .expect("validated SignalOut");
+    let source = runtime.required_sense("source")?;
+    let output = runtime.required_path("debug.inverted")?;
 
     runtime.begin_frame(HostTime { tick: 0 });
     runtime.port_writer().set_sense(source, ONE)?;
     runtime.loom();
 
-    let outbox = runtime.outbox();
-    let sample = outbox
-        .signals()
-        .iter()
-        .find(|sample| sample.path == output)
-        .expect("SignalOut sample");
+    let sample = runtime.outbox().signals()[0];
+    assert_eq!(sample.path, output);
     assert!(!is_truthy(sample.value));
 
     Ok(())
@@ -191,6 +186,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `last` picks the last matching row in source order. Each `eval` supplies a complete sample
 and reuses the same graph. [Tier E](https://docs.rs/wyrd-for-games/latest/wyrd/examples/tier_e/)
 shows how to share a pattern, read rows from a table and keep a timer across ticks.
+
+### Read a frame without advancing it
+
+In this checkout, resolve a single output once with `runtime.required_output(path)?`
+and read its level with `runtime.signal(handle)?`. The outbox records ordered effects
+instead. Restoring a save clears the outbox but preserves the saved level.
+
+For several facts, enable `declarations` and put a `view` after `threads` in a persistent
+weave. A lamp can still be on when its timer reaches zero. Read both facts directly:
+
+```rust
+use wyrd::{weave, HostTime, TimerMode};
+
+weave! {
+    mod lamp {
+        id: "lamp";
+        mode: persistent;
+        senses { pressed: Bool; }
+        knots { flash = KnotKind::timer(TimerMode::PulseHold, 2); }
+        threads {
+            pressed      -> flash.start;
+            flash.active -> lit: Bool;
+        }
+        view {
+            tick;
+            signal(lit);
+            remaining(flash) -> left;
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut lamp = lamp::bind()?;
+    for (tick, pressed) in [(1, true), (2, false)] {
+        lamp.sample(HostTime { tick }, &lamp::Senses { pressed })?;
+        lamp.loom();
+    }
+    let now = lamp.view()?;
+    assert_eq!((now.tick, now.lit, now.left), (2, true, 0));
+    Ok(())
+}
+```
+
+`view()` reads the live frame. `view_at(&save)` checks and reads a checkpoint without
+restoring it. Both leave effects alone and allocate nothing. For a graph built elsewhere, bind a
+standalone `view!` to its compiled plan. See [E04: Preview and retry a frame](crates/wyrd-for-games/src/examples/tier_e/e04_state_views.rs).
 
 ## How a host tick works
 
@@ -305,7 +346,7 @@ executable lessons. Each lesson is a complete Rustdoc example checked as a docte
 | **B** | Reusable Weaves | Monostable Pattern, two-plate door, Flag, Counter threshold, Delay |
 | **C** | Game-logic patterns | Latches, timers, cooldowns, Threshold, Map, Digitize, OnStart, Emit, Or, typed Composer |
 | **D** | Chamber-scale composition | Multi-object latch, moving-host target, room-transition request, checkpoints and presets |
-| **E** | Named declarations | [Rescue dispatch](crates/wyrd-for-games/src/examples/tier_e/e01_rescue_dispatch.rs), [delivery rates](crates/wyrd-for-games/src/examples/tier_e/e02_delivery_table.rs), [timed lock](crates/wyrd-for-games/src/examples/tier_e/e03_canal_lock.rs) |
+| **E** | Named declarations | [Rescue dispatch](crates/wyrd-for-games/src/examples/tier_e/e01_rescue_dispatch.rs), [delivery rates](crates/wyrd-for-games/src/examples/tier_e/e02_delivery_table.rs), [timed lock](crates/wyrd-for-games/src/examples/tier_e/e03_canal_lock.rs), [state views and retries](crates/wyrd-for-games/src/examples/tier_e/e04_state_views.rs) |
 
 Check the complete ladder with the same features used by docs.rs:
 
@@ -328,7 +369,7 @@ Enable exactly one of `signal-f32` and `signal-i32`.
 | `alloc` | `wyrd-for-games` | Heap-backed graph/runtime storage without `std` |
 | `signal-f32` (default) | `wyrd-for-games` | Floating-point signal path; uses `libm` for `no_std` square root |
 | `signal-i32` | `wyrd-for-games` | Q16 integer signal path for constrained hosts |
-| `declarations` | `wyrd-for-games` | Named `weave!` and `pattern!` modules with typed bindings, including `no_std` + `alloc` hosts |
+| `declarations` | `wyrd-for-games` | Named `weave!`, `pattern!` and `view!` modules with typed bindings, including `no_std` + `alloc` hosts |
 | `serde` | `wyrd-for-games` | Serde derives for author definitions |
 | `serde-ron` | `wyrd-for-games` | RON load/save with validation on load |
 | `serde-json` | `wyrd-for-games` | JSON load/save with validation on load |

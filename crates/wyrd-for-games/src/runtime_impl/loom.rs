@@ -10,8 +10,6 @@ use crate::foundation::{from_bool, is_truthy, signal_ops, FlagPriority, Signal, 
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-#[cfg(feature = "declarations")]
-use crate::runtime_impl::bind::MAX_PORTS;
 use crate::runtime_impl::bind::{KnotState, Runtime};
 use crate::runtime_impl::choice::WORD_BITS;
 use crate::runtime_impl::handles::{CmdId, HostPathId};
@@ -104,7 +102,7 @@ impl Runtime {
 /// Runtime-local output slots for a named weave's `eval`.
 ///
 /// Read these slots immediately after settling. Persistent bindings use
-/// [`Runtime::signal_input`] because restore replaces port rows, not slots.
+/// [`Runtime::signal`] because restore replaces port rows, not slots.
 #[cfg(feature = "declarations")]
 pub struct Evaluation<const S: usize, const O: usize> {
     owner: usize,
@@ -133,15 +131,7 @@ impl<const S: usize, const O: usize> Evaluation<S, O> {
         }
         let mut slots = [0; O];
         for (slot, name) in slots.iter_mut().zip(outputs) {
-            let index = usize::from(rt.required_knot(name)?.index);
-            if rt.plan.knots[index].path.is_none() {
-                return Err(crate::RecipeResolveError::Invalid {
-                    endpoint: crate::RecipeEndpoint::SignalOut,
-                    name: name.into(),
-                    reason: "the knot is not a SignalOut",
-                });
-            }
-            *slot = rt.plan.schedule.port_slots[index * MAX_PORTS];
+            *slot = rt.plan.sink(name)?.slot;
         }
         Ok(Self {
             owner: rt.owner,

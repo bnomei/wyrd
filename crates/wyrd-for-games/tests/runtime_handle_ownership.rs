@@ -60,6 +60,10 @@ fn assert_foreign_handles(a: Runtime, mut b: Runtime) {
     let cmd = a.cmd_id("fire").unwrap();
     let knot = a.knot_id("sense").unwrap();
 
+    assert!(matches!(
+        b.signal(a.required_output("level").unwrap()),
+        Err(HandleError::ForeignRuntime { .. })
+    ));
     assert_eq!(
         b.port_writer().set_sense(sense, ONE),
         Err(HandleError::ForeignRuntime { handle: "sense" })
@@ -85,4 +89,55 @@ fn assert_foreign_handles(a: Runtime, mut b: Runtime) {
 
     b.begin_frame(HostTime { tick: 0 });
     assert!(b.outbox().signals().is_empty());
+}
+
+#[test]
+fn output_levels_survive_restore_and_distinguish_sinks_sharing_a_path() {
+    use wyrd::{RecipeResolveError, ZERO};
+    let graph = wyrd::weave! {
+        id: "routing";
+        knots {
+            start = KnotKind::OnStart;
+            low = KnotKind::constant_bool(false);
+            left = KnotKind::signal_out("pair", SignalDomain::Bool);
+            right = KnotKind::signal_out("pair", SignalDomain::Bool);
+            pulse = KnotKind::signal_out("startup", SignalDomain::Bool);
+        }
+        threads { start.out -> left.in; low.out -> right.in; start.out -> pulse.in; }
+    }
+    .unwrap();
+    let mut rt = Runtime::bind(graph, BindOpts::default()).unwrap();
+    assert!(matches!(
+        rt.required_output("missing"),
+        Err(RecipeResolveError::Missing { .. })
+    ));
+    assert!(matches!(
+        rt.required_output("pair"),
+        Err(RecipeResolveError::Invalid { .. })
+    ));
+    assert!(matches!(
+        rt.required_sink("startup"),
+        Err(RecipeResolveError::Missing { .. })
+    ));
+    assert!(matches!(
+        rt.required_sink("start"),
+        Err(RecipeResolveError::Invalid { .. })
+    ));
+    let left = rt.required_sink("left").unwrap();
+    let right = rt.required_sink("right").unwrap();
+    let pulse = rt.required_output("startup").unwrap();
+    assert_eq!(rt.signal(pulse), Ok(ZERO));
+    rt.begin_frame(HostTime { tick: 8 });
+    rt.loom();
+    assert_eq!([rt.signal(left), rt.signal(right)], [Ok(ONE), Ok(ZERO)]);
+    let save = rt.snapshot();
+    let knot = rt.required_knot("pulse").unwrap();
+    rt.set_port_checked(knot, PortSlot::new(0), ZERO).unwrap();
+    assert_eq!(rt.signal(pulse), Ok(ZERO));
+    assert_eq!(rt.signal(left), Ok(ONE));
+    rt.restore(&save).unwrap();
+    assert!(rt.outbox().signals().is_empty());
+    assert_eq!(rt.signal(pulse), Ok(ONE));
+    rt.loom();
+    assert_eq!(rt.signal(pulse), Ok(ZERO));
 }
