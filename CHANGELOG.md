@@ -4,7 +4,7 @@ All notable public changes to Wyrd are documented here. The crates follow
 [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html); while versions are below
 1.0, a minor release may contain breaking public-API changes.
 
-## 0.11.0 - Unreleased
+## 0.11.0 - 2026-12-27
 
 Read a settled frame or a checkpoint without advancing the graph. Existing declarations
 need no edits. Update the core and Bevy adapter together. The `declarations` feature
