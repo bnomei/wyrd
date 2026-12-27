@@ -1,24 +1,20 @@
-//! Recognize ordered choices at bind time and collect the facts each row requires.
+//! Recognize ordered choices in `Select` chains at bind time.
 //!
-//! [`Composer::last`](crate::Composer::last) builds ordinary gates and `Select` knots.
-//! A scan reverses source order so the lowest surviving bit selects the last
-//! matching row. Picks share a scan when their conditions agree in order, even
-//! if their values and fallbacks differ. The schedule builds masks once it
-//! knows the facts' value slots.
+//! Rows run from highest to lowest priority, so the first surviving bit
+//! implements [`Composer::last`](crate::Composer::last). Picks with identical
+//! ordered conditions share a scan even if their values and fallbacks differ.
 
 use alloc::vec::Vec;
 
 use crate::runtime_impl::kind_tag::{Operation, RunKind};
 use crate::runtime_impl::schedule::Item;
 
-/// Shorter choices settle faster as plain Selects.
+// Only conditional rows count toward the limits for a single scan.
 const MIN_ROWS: usize = 3;
-/// Bounds bind work and table size when choices share or nest their rows.
 const MAX_ROWS: usize = 512;
-/// Rows per mask word, independent of the host's pointer width.
 pub(crate) const WORD_BITS: usize = u32::BITS as usize;
 
-/// Shared row tests in priority order, excluding the unconditional fallback.
+/// Each row requires all its facts. The unconditional fallback has no mask bit.
 pub(crate) struct Scan {
     pub(crate) conditions: Vec<u32>,
     /// Distinct Boolean inputs the scheduler must settle before the scan.
@@ -29,8 +25,8 @@ pub(crate) struct Scan {
     pub(crate) row: u32,
     /// `Or` outputs that can share the scan's match bit.
     pub(crate) matched: Vec<u32>,
-    /// Fuse the first pick into the scan only when every value, including
-    /// the fallback, is available before the first run (sense, constant or OnStart).
+    /// The first pick can share the scan's run only if all values, including
+    /// the fallback, are ready before any run.
     pub(crate) table: Option<(u32, Vec<u32>)>,
 }
 
@@ -42,7 +38,7 @@ impl Scan {
         }
     }
 
-    /// Everything the scan outputs besides its row.
+    /// Graph outputs that become ready with the private row index.
     pub(crate) fn results(&self) -> impl Iterator<Item = u32> + '_ {
         let table = self.table.iter().map(|&(result, _)| result);
         self.matched.iter().copied().chain(table)
@@ -60,8 +56,7 @@ pub(crate) enum Role {
         scan: usize,
         values: Vec<u32>,
     },
-    /// Take an output of `scan` itself: whether a conditional row won, or the
-    /// value of the row that did.
+    /// The scan supplies the match bit or the fused pick, including its fallback.
     Scanned {
         scan: usize,
     },
@@ -86,10 +81,9 @@ impl Lowering {
             return lowering;
         }
         let graph = Graph::new(items, refs);
-        // Walk back from steps, effects and results with no readers, which
-        // the host may inspect. An `Or` can appear before its pick in this
-        // walk, so find all picks first, then recompute dependencies using
-        // the scans' match bits.
+        // An `Or` may precede its pick in the reverse walk. Discover scans
+        // first, then account for `Or` outputs that can reuse a match bit.
+        // Terminal values stay visible even without a downstream reader.
         for find_matches in [false, true] {
             let mut used: Vec<bool> = graph.readers.iter().map(|&count| count == 0).collect();
             for (index, item) in items.iter().enumerate().rev() {
@@ -128,7 +122,6 @@ impl Lowering {
             .position(|scan| scan.conditions == conditions);
         let scan = known.unwrap_or(self.scans.len());
         if known.is_none() {
-            // The scan's row takes the next value past the graph's own.
             let row = (graph.producers.len() + scan) as u32;
             self.scans.push(graph.scan(conditions, row));
         }
@@ -149,12 +142,11 @@ impl Lowering {
     }
 }
 
-/// Map every computed value to its producer. An unmapped value is ready at
-/// the start of the pass, so a scan can read it without waiting for a run.
+/// A value with no producer is treated as ready before the first run.
 struct Graph<'a> {
     items: &'a [Item],
     producers: Vec<u32>,
-    /// How many inputs read each item.
+    /// Count input uses across all outputs of each item.
     readers: Vec<u32>,
 }
 

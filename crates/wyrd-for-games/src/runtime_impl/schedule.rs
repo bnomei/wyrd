@@ -1,12 +1,10 @@
 //! Group a validated graph into execution runs and assign value slots at bind time.
 //!
-//! Independent knots can change places. Random draws and each outbox list
-//! retain the graph's topological order. Only pure intermediates bypassed
-//! by a choice can move past the end of the regular loom runs.
+//! Grouping may reorder independent knots, but random draws and each
+//! outbox list retain the graph's topological order.
 //!
-//! Port addresses follow authored knot order, not execution order. Both ends
-//! of a thread map to the same slot. Direct writes and checkpoint restores
-//! use separate port rows until the next loom.
+//! Both ends of a thread share a value slot. Direct writes and checkpoint
+//! restores can give them distinct port values until the next loom.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -29,28 +27,23 @@ pub(crate) struct Schedule {
     pub(crate) port_slots: Vec<u32>,
     /// `(port, slot)` pairs excluding slot zero, which needs no copy into zeroed rows.
     ports: Vec<(u32, u32)>,
-    /// First knot and slot of each leading group of [`LANES`] senses with
-    /// consecutive knot IDs, as in a named weave. Loom copies each at once.
+    /// First knot and slot of each `LANES`-wide group. Both indices must
+    /// be consecutive within a group for loom to copy the slice.
     pub(crate) sense_groups: Vec<(KnotId, u32)>,
-    /// All other sense knots and their slots.
+    /// Individual copies start with the first short or nonconsecutive group.
     pub(crate) senses: Vec<(KnotId, u32)>,
-    /// OnStart knots and their output slots.
     pub(crate) on_starts: Vec<(KnotId, u32)>,
-    /// Slot and interned path of each SignalOut, in topological order. Samples
-    /// have their own outbox list, so they need no order relative to commands.
+    /// `(input slot, interned path)` for each `SignalOut`.
     pub(crate) signal_outs: Vec<(u32, u16)>,
     /// Topological order determines which commands fit under the frame's emit cap.
     pub(crate) emits: Vec<EmitStep>,
-    /// Input slots for fixed-width operations and variable-length records for
-    /// choices, packed in run order. See `place_scan` and `place_pick`.
+    /// Fixed-width input slots and variable-length choice records in run order.
     pub(crate) operands: Vec<u32>,
-    /// Knots with state, in evaluation order.
     pub(crate) steps: Vec<Step>,
-    /// Keep the three specialized table headers out of the main schedule.
     pub(crate) tables: Box<Tables>,
     pub(crate) runs: Vec<Run>,
-    /// A nonempty run list with no OnStart, stateful steps or commands can
-    /// settle directly from the sampled values.
+    /// Nonempty loom runs with no `OnStart`, steps or commands. `SignalOut`
+    /// samples are collected on either path.
     pub(crate) pure: bool,
     /// Length of the run prefix executed on every loom. The remaining runs
     /// reconstruct deferred ports from that pass without repeating effects.
@@ -59,15 +52,12 @@ pub(crate) struct Schedule {
     pub(crate) loom_values: usize,
 }
 
-/// Tables that only one kind of run reads.
 #[derive(Default)]
 pub(crate) struct Tables {
-    /// For each scan, one entry per block of facts for every word of rows. A set
-    /// bit means that row requires the fact in that lane.
+    /// Indexed by row word, then fact block. A set bit means that row
+    /// requires the fact in that lane.
     pub(crate) masks: Vec<[u32; LANES]>,
-    /// Input slot and plan of each Map.
     pub(crate) maps: Vec<(u32, MapPlan)>,
-    /// Input slot and plan of each Digitize.
     pub(crate) digitizes: Vec<(u32, DigitizePlan)>,
 }
 
@@ -95,15 +85,13 @@ pub(crate) struct Step {
     pub(crate) kid: KnotId,
 }
 
-/// Everything loom needs for one EmitCommand, by slot.
 #[derive(Clone, Copy)]
 pub(crate) struct EmitStep {
     pub(crate) trigger: u32,
-    /// The trigger again when no thread leads to the enable port.
+    /// An unwired enable reuses the trigger, which is true on every rising edge.
     pub(crate) enable: u32,
     pub(crate) payload: u32,
     pub(crate) kid: KnotId,
-    /// Interned command.
     pub(crate) cmd: u16,
 }
 
@@ -151,8 +139,8 @@ impl Item {
         }
     }
 
-    /// Choice lowering and scheduling must agree on every output, including
-    /// both crossing pulses of a threshold.
+    /// All outputs share one producer and readiness key. Omitting a threshold's
+    /// `crossed_up` or `crossed_down` would let a scan read it before the step.
     pub(crate) fn outputs(&self) -> core::ops::Range<usize> {
         let count = match self.operation {
             Operation::Pure(..) | Operation::Map(_) | Operation::Digitize(_) => 1,
@@ -404,19 +392,14 @@ impl Schedule {
         self.operands.extend(slots);
     }
 
-    /// Place a Map or Digitize whose table entry follows. Return its input slot.
     fn place_planned(&mut self, kind: RunKind, item: &Item) -> u32 {
         self.port_slots[item.out as usize] = self.open(kind, 1);
         self.port_slots[item.inputs[0] as usize]
     }
 
-    /// Find the first row whose facts all hold. Outputs its index as raw bits,
-    /// whether it precedes the fallback and, for a table, the value of that row.
-    ///
-    /// The operands are the number of rows with conditions, the number of blocks,
-    /// the first mask, the first slot of each block and, for a table, the slot of
-    /// each value. Blocks of [`LANES`] slots cover the facts, which mostly lie next
-    /// to each other.
+    /// Scan operands: conditional row count, block count, first mask index,
+    /// then each block's first slot. `Table` appends the candidate slots,
+    /// fallback last.
     fn place_scan(&mut self, scan: &Scan) {
         let out = self.open(scan.kind(), 2 + usize::from(scan.table.is_some()));
         self.port_slots[scan.row as usize] = out;
@@ -426,9 +409,9 @@ impl Schedule {
         let slot = |&(fact, row): &(u32, u32)| (self.port_slots[fact as usize] as usize, row);
         let mut needs: Vec<(usize, u32)> = scan.needs.iter().map(slot).collect();
         needs.sort_unstable();
-        // Slot zero, at least one fact and the two scan outputs guarantee a
-        // full block. Clamping the last block can include the outputs or
-        // overlap a previous block; only required lanes clear mask bits.
+        // Slot zero, one fact and two outputs guarantee a full block. The
+        // last block may overlap another or the outputs: unused lanes have
+        // zero requirement masks and cannot eliminate a row.
         let last_block = self.values.len() - LANES;
         let mut blocks: Vec<usize> = Vec::new();
         for &(slot, _) in &needs {
@@ -438,7 +421,6 @@ impl Schedule {
         }
         let rows = scan.conditions.len();
         let masks = self.tables.masks.len();
-        // No bit is set past the last row, so an exhausted scan ends on the fallback.
         let words = rows.div_ceil(WORD_BITS);
         self.tables
             .masks
@@ -460,8 +442,8 @@ impl Schedule {
         }
     }
 
-    /// Copy the value of the row that a scan found. The operands are the slot of
-    /// that row's index, the number of values, and the slot of each value.
+    /// Pick operands: row-index slot, value count including the fallback,
+    /// then the value slots in scan order.
     fn place_pick(&mut self, row: u32, values: &[u32], result: u32) {
         let out = self.open(RunKind::Pick, 1);
         self.read(&[row]);
@@ -516,8 +498,8 @@ fn order(
         if let Role::Pick { scan: index, .. } | Role::Scanned { scan: index } = *role {
             let scan = &scans[index];
             let row = scan.row as usize;
-            // Schedule a shared scan once, at its first consumer. Its outputs
-            // depend only on the facts; picks also wait for all candidate values.
+            // A fused pick uses only pre-seeded values. Separate picks must
+            // wait for their candidate values as well as the shared scan.
             if keys[row].kind != scan.kind() {
                 let key = after(scan.kind(), &scan.facts, &keys);
                 order.push((key, Work::Scan(index)));

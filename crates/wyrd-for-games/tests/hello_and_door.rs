@@ -1,5 +1,3 @@
-//! Integration: hello invert + and_door host loop (v2 dense ids).
-
 mod common;
 
 use common::signal_out_value;

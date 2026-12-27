@@ -1,9 +1,8 @@
-//! Thin Bevy 0.20 bridge for Wyrd — no graph topology on Entities.
+//! Run bound Wyrd graphs in Bevy's `Update` schedule using `signal-f32`.
 //!
-//! Host tick order: [`WyrdSet::Sample`] → [`WyrdSet::Loom`] → [`WyrdSet::Apply`].
-//! The plugin only drives loom; games own sample/apply systems. Bevy
-//! **Messages** (`WyrdSignalConfirm`) are post-apply VFX/UI confirmations —
-//! never Weave Threads. f32 signal path only.
+//! Game systems write senses in [`WyrdSet::Sample`] and apply outbox effects
+//! in [`WyrdSet::Apply`]. Between them, [`WyrdPlugin`] settles each instance
+//! in [`WyrdWorld`]. Graph topology stays off Bevy entities.
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 #![warn(missing_docs)]
@@ -18,18 +17,18 @@ use wyrd::runtime::{
     BindError, HandleError, HostPathId, Outbox, Recipe, RecipeError, Runtime, SenseId,
 };
 
-/// Ordered host integration sets. Sample → Loom → Apply.
+/// System sets ordered by [`WyrdPlugin`] within `Update`.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WyrdSet {
-    /// Host writes dense senses from world state.
+    /// Game systems write senses from world state.
     Sample,
-    /// Plugin-driven settle (`loom_all`).
+    /// [`loom_all`] settles every active instance.
     Loom,
-    /// Host applies outbox to components / world effects.
+    /// Game systems apply the outbox to the world.
     Apply,
 }
 
-/// One bound Runtime. Host owns sampling and applying outbox.
+/// A bound runtime with its own label and Bevy tick counter.
 pub struct WyrdInstance {
     label: String,
     runtime: Runtime,
@@ -37,16 +36,14 @@ pub struct WyrdInstance {
 }
 
 impl WyrdInstance {
-    /// Bind `weave` with default opts under a host-visible label.
+    /// Bind `weave` with default options and start at tick zero.
     pub fn new(label: impl Into<String>, weave: Weave) -> Result<Self, BindError> {
         let runtime = Runtime::bind(weave, Default::default())?;
         Ok(Self::from_runtime(label, runtime))
     }
 
-    /// Store an already-bound runtime under a host-visible label.
-    ///
-    /// [`WyrdRecipePlugin`] uses this after [`Recipe::bind`] has resolved its
-    /// typed ports. Hosts can use it when they own binding separately.
+    /// Keep the runtime's state and resolved handles. The adapter starts its
+    /// own tick at zero even if the runtime has already settled frames.
     pub fn from_runtime(label: impl Into<String>, runtime: Runtime) -> Self {
         Self {
             label: label.into(),
@@ -60,12 +57,12 @@ impl WyrdInstance {
         &self.label
     }
 
-    /// Monotonic frame counter advanced by [`loom_all`].
+    /// Tick that [`loom_all`] will pass to this instance next. It wraps after [`u64::MAX`].
     pub fn tick(&self) -> u64 {
         self.tick
     }
 
-    /// Borrow the bound dense runtime for resolve/sample/apply helpers.
+    /// Access the runtime for handle resolution and port inspection.
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
     }
@@ -75,7 +72,7 @@ impl WyrdInstance {
         &mut self.runtime
     }
 
-    /// Outbox view for the current frame (valid until the next `begin_frame`).
+    /// Effects of the current frame. Starting a frame or restoring a snapshot clears them.
     pub fn outbox(&self) -> Outbox<'_> {
         self.runtime.outbox()
     }
@@ -102,14 +99,11 @@ pub struct WyrdInstanceId {
     generation: u64,
 }
 
-/// The Bevy resource installed for one typed [`Recipe`].
+/// Startup result for one typed [`Recipe`], initially pending.
 ///
-/// It is initially pending and is populated during startup by
-/// [`WyrdRecipePlugin`]. A bind or port-resolution failure is retained in the
-/// resource, rather than panicking or leaving a half-bound runtime in
-/// [`WyrdWorld`]. The generational instance id is always checked by
-/// [`WyrdWorld`], so removal safely makes [`Self::get`] and [`Self::get_mut`]
-/// return `None`.
+/// [`WyrdRecipePlugin`] records either the instance handle and ports or a
+/// [`RecipeError`]. Removing the instance does not erase this result. Use
+/// [`Self::get`] or [`Self::get_mut`] to check that the instance is still live.
 #[derive(Resource)]
 pub struct WyrdRecipeInstance<R: Recipe> {
     state: WyrdRecipeState<R>,
@@ -133,7 +127,7 @@ impl<R: Recipe> Default for WyrdRecipeInstance<R> {
 }
 
 impl<R: Recipe> WyrdRecipeInstance<R> {
-    /// Returns the generational WyrdWorld handle after successful startup.
+    /// Instance handle assigned by [`WyrdWorld`] at startup, if binding succeeded.
     pub fn instance(&self) -> Option<WyrdInstanceId> {
         match self.state {
             WyrdRecipeState::Ready { instance, .. } => Some(instance),
@@ -157,15 +151,15 @@ impl<R: Recipe> WyrdRecipeInstance<R> {
         }
     }
 
-    /// Whether startup has bound the recipe and resolved its typed ports.
+    /// Whether startup succeeded. This stays true after removal from [`WyrdWorld`].
     pub fn is_ready(&self) -> bool {
         matches!(self.state, WyrdRecipeState::Ready { .. })
     }
 
-    /// Borrow the typed ports with their currently live Wyrd instance.
+    /// Borrow the typed ports and their live instance together.
     ///
-    /// This returns `None` while startup is pending, after a failed bind, or
-    /// after the host has removed the generational instance from [`WyrdWorld`].
+    /// Returns `None` before startup, on bind failure, after removal, or when
+    /// `world` is not the resource that issued the handle.
     pub fn get<'a>(&'a self, world: &'a WyrdWorld) -> Option<(&'a R::Ports, &'a WyrdInstance)> {
         let WyrdRecipeState::Ready { instance, ports } = &self.state else {
             return None;
@@ -173,10 +167,7 @@ impl<R: Recipe> WyrdRecipeInstance<R> {
         world.get(*instance).map(|runtime| (ports, runtime))
     }
 
-    /// Mutably borrow the typed ports with their currently live Wyrd instance.
-    ///
-    /// As with [`Self::get`], stale or removed instance handles are safe and
-    /// yield `None` instead of a dangling runtime reference.
+    /// Like [`Self::get`], with mutable access to the instance and shared access to its ports.
     pub fn get_mut<'a>(
         &'a self,
         world: &'a mut WyrdWorld,
@@ -213,11 +204,8 @@ impl<R: Recipe> WyrdRecipeInstance<R> {
 /// app.add_plugins((WyrdPlugin, WyrdRecipePlugin::<GameRecipe>::default()));
 /// ```
 ///
-/// Game systems continue to own [`WyrdSet::Sample`] and [`WyrdSet::Apply`].
-/// They read [`WyrdRecipeInstance`] for typed ports, then use
-/// [`WyrdRecipeInstance::get`] or
-/// [`WyrdRecipeInstance::get_mut`] against [`WyrdWorld`] to safely access the
-/// bound runtime.
+/// Read [`WyrdRecipeInstance`] in the game's sample and apply systems. On
+/// failure it holds the error and the plugin inserts no instance.
 pub struct WyrdRecipePlugin<R: Recipe>(PhantomData<fn() -> R>);
 
 impl<R: Recipe> Default for WyrdRecipePlugin<R> {
@@ -227,7 +215,7 @@ impl<R: Recipe> Default for WyrdRecipePlugin<R> {
 }
 
 impl<R: Recipe> WyrdRecipePlugin<R> {
-    /// Construct the generic typed-recipe plugin.
+    /// Create the plugin. Binding runs at startup.
     pub fn new() -> Self {
         Self::default()
     }
@@ -266,7 +254,7 @@ struct WyrdInstanceSlot {
     next_free: Option<usize>,
 }
 
-// Monotonic owner identity prevents handles from crossing WyrdWorld resources.
+// Replacing the resource can repeat both the slot and its generation.
 static NEXT_WORLD_OWNER: AtomicUsize = AtomicUsize::new(1);
 
 fn next_world_owner() -> usize {
@@ -423,8 +411,7 @@ impl WyrdWorld {
     }
 }
 
-/// Demo/test binding for the and-door sample (not a general host primitive).
-/// Resolve your own `SenseId` / `HostPathId` fields at setup for production games.
+/// Manually resolved ports for the two-plate door tests and benchmarks.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct AndDoorBinding {
     /// Dense sense for the first pressure plate `SignalIn`.
@@ -437,16 +424,15 @@ pub struct AndDoorBinding {
     pub instance: WyrdInstanceId,
 }
 
-/// Host-owned door state on an Entity (not a Wyrd Knot).
+/// Bevy component that receives the door example's `door.open` signal.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Door {
-    /// Host-owned door state mirrored from the weave outbox.
+    /// Last level applied by the host.
     pub open: bool,
 }
 
-/// Confirmation that a SignalOut level was applied by the host (VFX/UI only).
-///
-/// **Not** a Thread. Topology lives only in the Weave.
+/// Optional message for UI or effects after a host system applies a change.
+/// [`WyrdPlugin`] registers the message but leaves sending it to the host.
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WyrdSignalConfirm {
     /// Host path whose applied level changed this frame.
@@ -470,10 +456,10 @@ impl Plugin for WyrdPlugin {
     }
 }
 
-/// Advance tick, clear outbox, loom every instance.
-/// Host systems write senses in `WyrdSet::Sample` and read outbox in `WyrdSet::Apply`.
+/// Settle each active instance once at its current tick, then advance its counter.
 ///
-/// Loom is infallible after a successful bind (validate already ran).
+/// Starting the frame clears the previous outbox but keeps the senses written
+/// during [`WyrdSet::Sample`]. Unwritten senses retain their previous values.
 pub fn loom_all(mut world: ResMut<WyrdWorld>) {
     // Slots after the last live instance can remain vacant after a room unload.
     let live = world.len();
@@ -484,14 +470,16 @@ pub fn loom_all(mut world: ResMut<WyrdWorld>) {
     }
 }
 
-/// Write ONE/ZERO into a sense port through its dense [`SenseId`].
+/// Write [`ONE`] or [`ZERO`] to a sense. A rejected handle leaves the
+/// previous value in place.
 #[inline]
 pub fn set_sense_bool(inst: &mut WyrdInstance, id: SenseId, on: bool) -> Result<(), HandleError> {
     let v = if on { ONE } else { ZERO };
     inst.runtime.port_writer().set_sense(id, v)
 }
 
-/// Read truthy SignalOut by HostPathId.
+/// Return whether the first outbox sample for `path` is nonzero.
+/// A valid path with no sample returns `false`, including just after restore.
 ///
 /// Returns [`HandleError::ForeignRuntime`] when `path` belongs to another
 /// instance, and [`HandleError::InvalidHostPath`] for an invalid local path.
@@ -507,10 +495,9 @@ pub fn signal_truthy(inst: &WyrdInstance, path: HostPathId) -> Result<bool, Hand
         .unwrap_or(false))
 }
 
-/// Apply a SignalOut level into a host `bool`, returning `true` if the value changed.
+/// Store the result of [`signal_truthy`] in `slot` and return whether it changed.
 ///
-/// Returns the same handle validation errors as [`signal_truthy`] and leaves
-/// `slot` unchanged when validation fails.
+/// An absent sample sets `slot` to `false`. A handle error leaves it unchanged.
 pub fn apply_signal_bool(
     inst: &WyrdInstance,
     path: HostPathId,
@@ -713,8 +700,6 @@ mod tests {
         app.add_plugins(MinimalPlugins)
             .add_plugins((WyrdPlugin, WyrdRecipePlugin::<AndDoorRecipe>::default()));
 
-        // Startup binds exactly once, resolving the recipe ports before host
-        // systems choose how to sample and apply them.
         app.update();
         {
             let recipe = app.world().resource::<WyrdRecipeInstance<AndDoorRecipe>>();

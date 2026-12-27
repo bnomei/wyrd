@@ -1,8 +1,7 @@
 //! Classify knots for scheduling and specialize arithmetic at bind time.
 //!
-//! Pure runs specialize by operation, gate width and numeric domain. `Map`
-//! and `Digitize` use per-knot plans within a run. Steps advance knot state;
-//! `SignalOut` and `EmitCommand` collect effects after those runs finish.
+//! `Map` and `Digitize` use per-knot plans in pure runs. Stateful steps
+//! run before `EmitCommand` and `SignalOut` collect effects.
 
 #[cfg(feature = "signal-i32")]
 use crate::foundation::signal::div_u64;
@@ -12,13 +11,11 @@ use crate::foundation::{
 #[cfg(feature = "signal-f32")]
 use crate::runtime_impl::loom::normalize_count;
 
-/// Exact i32 affine-map execution plan built once at bind.
+/// Integer map with the ratio of output to input span reduced at bind.
 ///
-/// The input and output spans are reduced by their greatest common divisor before
-/// settle. Offsets, spans and both remaining factors fit in `u32`, so their per-tick
-/// product fits in `u64` even for full-domain maps. That avoids `i128` helpers on
-/// 32-bit constrained targets while retaining truncation-toward-zero for descending
-/// output ranges.
+/// The clamped input offset and multiplier each fit in `u32`, so even a
+/// full-range product fits in `u64`. Applying the sign after division
+/// truncates descending offsets toward zero.
 #[cfg(feature = "signal-i32")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum MapPlan {
@@ -155,7 +152,6 @@ impl MapPlan {
                 multiplier,
                 divisor,
             } => {
-                // Inputs often rest at an end of the range, where the output is authored.
                 if input <= in_min {
                     return out_min;
                 }
@@ -224,18 +220,15 @@ impl DigitizePlan {
     }
 }
 
-/// Linear map with the reciprocal of its input span, prepared at bind.
+/// Input spans smaller than `f32::EPSILON` map to `out_min`.
 #[cfg(feature = "signal-f32")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MapPlan {
     count: bool,
-    /// No input span, so the output is always `out_min`.
     degenerate: bool,
     in_min: Signal,
     out_min: Signal,
-    /// `1 / (in_max - in_min)`.
     inv_in_span: Signal,
-    /// `out_max - out_min`.
     out_span: Signal,
 }
 
@@ -275,18 +268,16 @@ impl MapPlan {
     }
 }
 
-/// Quantizer into bins, endpoints included, with scales prepared at bind.
+/// At most one step or an input span smaller than `f32::EPSILON` yields `out_min`.
 #[cfg(feature = "signal-f32")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DigitizePlan {
     count: bool,
-    /// At most one step or no input span, so the output is always `out_min`.
     degenerate: bool,
     in_min: Signal,
     out_min: Signal,
-    /// `steps / (in_max - in_min)` for the bin index.
+    /// There are `steps` input bins but only `steps - 1` gaps between outputs.
     bin_scale: Signal,
-    /// `(out_max - out_min) / (steps - 1)`.
     out_scale: Signal,
     last_bin: Signal,
 }
@@ -367,10 +358,7 @@ fn gcd_u32(mut lhs: u32, mut rhs: u32) -> u32 {
     lhs
 }
 
-/// Dispatch loop for a run of scheduled operations. Kinds before [`Self::Scan`]
-/// are fixed-width pure operations with one output each.
-///
-/// Derived ordering sets the execution order within a dependency round.
+/// Variant order sets the execution order within a dependency round.
 /// A reader whose kind sorts before its producer needs another round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RunKind {
@@ -412,21 +400,17 @@ pub(crate) enum RunKind {
     Identity,
     /// Produce a private row index and a Boolean match bit for a choice.
     Scan,
-    /// Find the winning row of a choice and copy its value.
+    /// Fuse a scan and its first pick, producing a third output.
     Table,
-    /// Copy the value of a scan's winning row.
+    /// Read a previously computed row index to select a value.
     Pick,
-    /// One input through a [`MapPlan`].
     Map,
-    /// One input through a [`DigitizePlan`].
     Digitize,
-    /// Knots with state.
     Steps,
 }
 
 impl RunKind {
-    /// Source slots per [`Operation::Pure`], including parameter constants.
-    /// Choice records, numeric plans and stateful steps have their own layouts.
+    /// Input stride including parameter constants. Valid only for [`Operation::Pure`].
     pub(crate) fn width(self) -> usize {
         match self {
             Self::And4 | Self::Or4 => 4,
@@ -456,10 +440,8 @@ pub(crate) enum Operation {
     Map(MapPlan),
     Digitize(DigitizePlan),
     Step(KindTag),
-    /// Sample its input after the last loom run, without waiting for deferred ports.
     SignalOut,
-    /// Appends a command when its trigger rises, once everything else has
-    /// settled. An unwired enable means always enabled, though its port holds zero.
+    /// An unwired enable means always enabled, though its port reads zero.
     EmitCommand {
         enable_wired: bool,
     },
@@ -609,10 +591,7 @@ impl Operation {
     }
 }
 
-/// Dispatch tag for a knot with state.
-///
-/// `repr(u8)` gives the dispatch loop a dedicated discriminant byte rather
-/// than requiring it to decode a variant from a payload field.
+/// Bind-time parameters for a stateful step. Mutable state stays with the runtime.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum KindTag {
@@ -634,7 +613,6 @@ pub(crate) enum KindTag {
         offset: u16,
     },
     Threshold {
-        // `repr(u8)` keeps the declared order. This one shares the tag's word.
         use_hysteresis: bool,
         high: Signal,
         low: Signal,

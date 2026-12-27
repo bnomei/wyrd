@@ -1,7 +1,8 @@
-//! Pin the allocation boundary for one settle per frame on a warm runtime.
+//! Allocation and buffer-capacity regressions on a warm runtime.
 //!
-//! Count calls on the test thread only. Other tests can allocate concurrently.
-//! Reading a deferred row for inspection is outside the host output path.
+//! The choice test counts allocations on its own thread across sense writes,
+//! one loom per frame, checked port reads and reuse of a snapshot buffer.
+//! The outbox and delay tests check capacity and length separately.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -15,7 +16,8 @@ thread_local!(static ALLOCATIONS: Cell<usize> = const { Cell::new(0) });
 
 struct Counting;
 
-// SAFETY: every call goes to the system allocator unchanged.
+// SAFETY: Counting only updates a thread-local Cell. Allocation and deallocation
+// forward the original arguments to System.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.with(|count| count.set(count.get() + 1));

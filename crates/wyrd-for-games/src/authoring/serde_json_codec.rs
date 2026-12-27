@@ -1,6 +1,5 @@
-//! JSON load/save for weaves with validate-on-decode (`serde-json` feature).
-//!
-//! Schema matches the RON codec (`WeaveDef`).
+//! JSON and RON share the [`WeaveDef`] schema. Decoding validates graph
+//! structure and the numeric path, not the host's resource budget.
 
 use core::fmt;
 
@@ -16,9 +15,9 @@ pub enum JsonCodecError {
     Parse {
         /// Underlying `serde_json` parse error.
         source: serde_json::Error,
-        /// One-based line number for diagnostics.
+        /// Line reported by `serde_json`.
         line: usize,
-        /// One-based column number for diagnostics.
+        /// Column reported by `serde_json`, which can be zero at end of input.
         column: usize,
     },
     /// Parsed definition failed [`Weave`] validation.

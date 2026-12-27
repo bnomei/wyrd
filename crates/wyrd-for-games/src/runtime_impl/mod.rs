@@ -1,12 +1,8 @@
-//! Executable runtime: bind a validated Weave, sample senses, loom, read outbox.
+//! Bind a validated weave to a shared schedule and per-runtime state.
 //!
-//! [`Runtime::bind`] compiles the graph into a shared schedule and allocates
-//! per-instance state. [`Runtime::begin_frame`] clears prior effects without
-//! clearing senses. The host samples through [`PortWriter`], settles with
-//! [`Runtime::loom`] and applies the ordered [`Outbox`] before saving state.
-//!
-//! Executable learning material lives in [`crate::examples`] rather than the
-//! runtime API.
+//! [`Runtime::begin_frame`] clears effects but retains senses. Each
+//! [`Runtime::loom`] advances state and appends to the frame's [`Outbox`].
+//! Apply those effects before saving: checkpoints do not replay them.
 
 pub(crate) mod bind;
 pub(crate) mod choice;

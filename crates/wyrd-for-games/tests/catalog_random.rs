@@ -107,7 +107,7 @@ fn gate_rising_samples_once() {
     rt.begin_frame(HostTime { tick: 0 });
     rt.port_writer().set_sense(g, ZERO).unwrap();
     rt.loom();
-    let held0 = signal_out_value(&rt, "y"); // first sample false → hold 0
+    let held0 = signal_out_value(&rt, "y");
     assert_eq!(held0, ZERO);
 
     rt.begin_frame(HostTime { tick: 1 });
@@ -124,14 +124,14 @@ fn gate_rising_samples_once() {
     }
 
     rt.begin_frame(HostTime { tick: 2 });
-    rt.port_writer().set_sense(g, ONE).unwrap(); // held — no new sample
+    rt.port_writer().set_sense(g, ONE).unwrap();
     rt.loom();
     assert_eq!(signal_out_value(&rt, "y"), v1);
 
     rt.begin_frame(HostTime { tick: 3 });
     rt.port_writer().set_sense(g, ZERO).unwrap();
     rt.loom();
-    assert_eq!(signal_out_value(&rt, "y"), v1); // still hold last
+    assert_eq!(signal_out_value(&rt, "y"), v1);
 
     rt.begin_frame(HostTime { tick: 4 });
     rt.port_writer().set_sense(g, ONE).unwrap();
@@ -240,7 +240,6 @@ fn reseed_matches_fresh_bind() {
     let second = signal_out_value(&rt, "y");
     assert_ne!(first, second);
 
-    // Room retry: reseed to the same BindOpts seed restores the bind stream.
     rt.reseed(Seed(1));
     rt.begin_frame(HostTime { tick: 2 });
     rt.loom();
@@ -271,14 +270,13 @@ fn require_gate_without_wire_rejected() {
     ));
 }
 
-/// Both knots draw from one stream, so the first in topological order must draw
-/// first even when its bounds take longer to settle.
+/// Both knots draw from one stream. Deriving their equal lower bounds with
+/// Add and Neg in opposite orders must not swap the draws.
 #[test]
 fn draws_follow_topological_order_whatever_feeds_them() {
     let runtime = |derived: bool| {
         let weave = Weave::compose("order", |c| {
             let zero = c.level_constant("zero", 0.0)?;
-            // Two operations on zero, in a different order for each bound.
             let (mut first, mut second) = (zero.clone(), zero.clone());
             if derived {
                 first = c.calc("first-add", CalcOp::Add, &zero, &zero)?;

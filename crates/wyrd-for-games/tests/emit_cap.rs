@@ -1,4 +1,5 @@
-//! Emit-per-tick hard cap (BindOpts::max_emits_per_tick).
+//! All looms in one frame share `max_emits_per_tick`. Starting the next
+//! frame clears both retained commands and the dropped count.
 
 use wyrd::SignalDomain;
 use wyrd::Weave;
@@ -7,7 +8,6 @@ use wyrd::{HostTime, KnotKind, ONE, ZERO};
 
 #[test]
 fn many_emits_same_tick_capped() {
-    // 4 independent rising emits same loom; cap at 2.
     let mut b = Weave::builder("cap").unwrap();
     let k_b0 = b
         .knot("b0", KnotKind::signal_in(SignalDomain::Bool))

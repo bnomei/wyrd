@@ -1,10 +1,8 @@
-//! Structural validation checks knot parameters, required inputs, fan-in,
-//! cycles and signal domains. It returns one resolved edge per thread in
-//! author order, whether the builder supplied the endpoints or the validator
-//! resolved them by name.
+//! Structural validation returns one resolved edge per thread in author
+//! order. Builder edges and named definitions follow the same graph checks.
 //!
-//! [`validate()`] and [`validate_report`] check resource budgets on an existing
-//! [`Weave`]. Compilation uses the same budget walk to get topological order.
+//! [`validate()`] and [`validate_report`] check budgets on a validated
+//! [`Weave`]. Compilation uses the same traversal for topological order.
 
 use core::fmt;
 
@@ -167,11 +165,11 @@ pub fn validate_report(weave: &Weave, budget: &Budget) -> Result<ValidateReport,
     Ok(report)
 }
 
-// Both traversals check thread count first: the last valid index is at most 65,534.
+// Both traversals cap the thread count at u16::MAX, leaving that index unused.
 const NO_EDGE: u16 = u16::MAX;
 
-/// Check the hard limits and return the knots in topological order. The order
-/// is incomplete for a cyclic graph, which definition validation rejects.
+/// Definition validation has already rejected cycles. The order here also
+/// breaks ties between random draws and between outbox entries.
 pub(crate) fn validate_budget(
     weave: &Weave,
     budget: &Budget,
@@ -211,8 +209,8 @@ pub(crate) fn validate_budget(
         )?;
     }
 
-    // Topological ties affect output order. Prepend in reverse so newly ready
-    // siblings enter the stack in author order and the last one runs first.
+    // Prepend in reverse so newly ready siblings enter the stack in thread
+    // order. The last one pushed comes first in the topological order.
     let mut heads = vec![NO_EDGE; knots.len()];
     let mut siblings = vec![NO_EDGE; edges.len()];
     for (i, edge) in edges.iter().enumerate().rev() {
@@ -387,7 +385,6 @@ fn validate_indexed_def(
         if !known {
             let from = lookup(&thread.from.knot)?;
             let to = lookup(&thread.to.knot)?;
-            // The knot count passed the u16 limit above.
             edges.push(Edge {
                 from: KnotId::from_raw(from as u16),
                 from_slot: check_port(&def.knots[from], &thread.from.port, PortDir::Out)?,
@@ -404,7 +401,6 @@ fn validate_indexed_def(
             });
         }
         wired_inputs[to] |= bit;
-        // The thread count passed the u16 limit above.
         siblings.push(core::mem::replace(&mut heads[from], i as u16));
     }
     for (i, knot) in def.knots.iter().enumerate() {
@@ -681,9 +677,8 @@ impl Weave {
     }
 }
 
-// Unify ports that share a variable on one knot, then follow the resolved
-// edges. The paired named threads identify the endpoints in diagnostics.
-// Only components touching an exported input may defer domain resolution.
+// Pair edges with named threads for diagnostics. An active component can
+// defer domain resolution only if it includes an exported input.
 fn infer_domains(
     knots: &[crate::KnotDef],
     threads: &[crate::ThreadDef],

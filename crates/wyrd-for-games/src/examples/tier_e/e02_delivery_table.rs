@@ -1,8 +1,9 @@
 //! # E02: Price a delivery
 //!
-//! The freight desk maintains a table of adjustments. Every fact in a row
-//! must hold. The last applicable row wins, so a waiver can cancel a penalty.
-//! The graph defines each fact once, regardless of how many rows use it.
+//! Select a per-unit rate from a table of delivery rules. Every fact in a
+//! row must hold, and the last matching row wins. A waiver overrides the
+//! loss rate. If a row matches and the shipment is late, the graph deducts
+//! a flat fee of three even when the selected rate is zero.
 //!
 //! ```
 //! use wyrd::{from_level, validate_report, weave, Budget, HostTime};
@@ -74,11 +75,9 @@
 //! that the mapping covers every variant. An empty fact list always matches;
 //! an empty table selects the fallback and clears `.matched`.
 //!
-//! Bind once for the whole table. Changing a shipment only needs another
-//! `eval`, even at the same tick. Changing a row requires rebuilding the
-//! graph. Binding can combine rows into a single scan, but the full graph
-//! still counts toward the budget. This example crosses the soft depth
-//! threshold and stays within the default hard limits.
+//! `eval` can price another shipment on the same tick. Changing a row
+//! requires rebuilding and binding the graph. `validate_report` checks the
+//! full graph against the budget and reports warnings separately from errors.
 //!
 //! For rows loaded at run time, use [`Composer::last_from`](crate::Composer::last_from)
 //! inside [`Weave::compose`](crate::Weave::compose).

@@ -1,8 +1,5 @@
-//! RON load/save for weaves with validate-on-decode (`serde-ron` feature).
-//!
-//! The wire schema is [`WeaveDef`], matching the JSON codec. Parsing never
-//! produces an executable runtime — [`from_ron`] always runs full validation
-//! before returning an immutable [`Weave`].
+//! RON and JSON share the [`WeaveDef`] schema. Decoding validates graph
+//! structure and the numeric path, not the host's resource budget.
 
 use core::fmt;
 

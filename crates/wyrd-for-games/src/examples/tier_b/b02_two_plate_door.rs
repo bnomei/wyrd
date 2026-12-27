@@ -1,6 +1,8 @@
 //! # B02: A host-owned two-plate door
 //!
-//! Revisit the two-plate condition and make the ownership boundary explicit.
+//! The two-plate graph from [A02](crate::examples::tier_a::a02_two_plate_and)
+//! reports whether both plates are active now. It does not remember whether
+//! the door opened on a previous frame.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE, ZERO};

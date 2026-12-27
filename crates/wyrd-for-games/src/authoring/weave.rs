@@ -133,8 +133,8 @@ impl Weave {
         &self.knots
     }
 
-    /// Named threads in author order. Reordering threads can change which
-    /// of two newly ready knots runs first.
+    /// Thread order breaks topological ties at bind and contributes to the
+    /// checkpoint fingerprint, even when the connections are unchanged.
     pub fn threads(&self) -> &[ThreadDef] {
         &self.threads
     }

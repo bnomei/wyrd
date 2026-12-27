@@ -1,4 +1,5 @@
-//! Host unit coverage (kept out of host.rs to avoid match residual line noise).
+//! Host command conversion and the `tick_once` error boundary: failed
+//! sampling must return the handle error without calling `apply`.
 
 use wyrd::SignalDomain;
 use wyrd::Weave;

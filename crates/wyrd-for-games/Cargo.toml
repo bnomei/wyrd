@@ -22,7 +22,7 @@ name = "wyrd"
 [features]
 default = ["std", "signal-f32"]
 std = ["no-std-compat/std"]
-# Exactly one signal path should be enabled for a given build.
+# The signal paths are mutually exclusive. Disable defaults to select Q16.
 signal-f32 = ["dep:libm"]
 signal-i32 = []
 alloc = ["no-std-compat/alloc"]
@@ -30,8 +30,7 @@ declarations = ["dep:wyrd-for-games-macros"]
 serde = ["dep:serde"]
 serde-ron = ["serde", "dep:ron", "std"]
 serde-json = ["serde", "dep:serde_json", "std"]
-# Tooling-only schema support. It intentionally selects `std` and `serde`, so
-# alloc/no_std consumers do not resolve schemars or its JSON dependencies.
+# Schema generation requires std and is separate from the serialization codecs.
 schema = ["std", "serde", "dep:schemars"]
 
 [dependencies]
@@ -51,8 +50,7 @@ divan = "0.1"
 name = "declarations"
 required-features = ["declarations"]
 
-# Split bench binaries so the suite can grow without one mega-file.
-# Shared builders: benches/common.rs (#[path] include per binary).
+# List benches explicitly so Cargo does not run benches/common.rs as a target.
 [[bench]]
 name = "settle_chain"
 path = "benches/settle_chain.rs"

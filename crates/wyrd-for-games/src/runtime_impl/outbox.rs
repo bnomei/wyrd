@@ -1,20 +1,17 @@
-//! Host I/O surfaces for one loom frame: sense writes and act outbox.
-//!
-//! Hosts write individual senses through [`PortWriter`]. Named bindings use
-//! the same writer for contiguous groups of typed inputs. After loom, the host
-//! reads ordered signal samples, capped commands and dropped emits from [`Outbox`].
+//! Host input and output for a loom frame. [`PortWriter`] updates held
+//! senses; [`Outbox`] borrows the effects of all settles in the frame.
 
 use crate::foundation::{Signal, SignalDomain, ONE, ZERO};
 
 use crate::runtime_impl::error::HandleError;
 use crate::runtime_impl::handles::{CmdId, HostPathId, SenseId};
 
-/// One `SignalOut` level appended by a settle pass this frame.
+/// One `SignalOut` sample from a single settle pass.
 #[derive(Copy, Clone, Debug)]
 pub struct SignalOutSample {
-    /// Dense id for the `SignalOut` host path (resolve once after bind).
+    /// Runtime-local id of the host path.
     pub path: HostPathId,
-    /// Signal level written by the loom this frame.
+    /// Value in the `SignalOut` knot's declared domain.
     pub value: Signal,
 }
 
@@ -23,13 +20,13 @@ pub struct SignalOutSample {
 pub struct Emit {
     /// Dense id for the interned `EmitCommand` name.
     pub cmd: CmdId,
-    /// Optional payload sampled from the emit knot's `payload` port.
+    /// Value of the `payload` port, or zero if unwired.
     pub payload: Signal,
 }
 
-/// Borrowed view of this frame's acts and dropped-emit telemetry after loom.
+/// This frame's signal samples, retained commands and dropped-command count.
 ///
-/// Each settle appends samples and commands in evaluation order. The next
+/// Each settle appends to each list in topological order. The next
 /// [`Runtime::begin_frame`](crate::Runtime::begin_frame) clears both lists
 /// and resets [`Self::dropped_emits`].
 pub struct Outbox<'a> {
@@ -39,12 +36,12 @@ pub struct Outbox<'a> {
 }
 
 impl Outbox<'_> {
-    /// SignalOut samples in loom write order.
+    /// One sample per `SignalOut` per settle, independent of the emit cap.
     pub fn signals(&self) -> &[SignalOutSample] {
         self.signals
     }
 
-    /// EmitCommand entries in evaluation order, up to the frame limit set at bind.
+    /// Commands retained under the frame limit set at bind.
     pub fn emits(&self) -> &[Emit] {
         self.emits
     }
@@ -90,10 +87,8 @@ impl PortWriter<'_> {
     }
 }
 
-/// A nonempty block of `N` consecutive `SignalIn` knots starting at `START`.
-///
-/// Only the declaration compiler uses this handle. Keep its storage private:
-/// even a hidden macro helper can be called directly by downstream Rust code.
+/// A runtime-local block of consecutive `SignalIn` knots in one domain.
+/// `START` is a knot index, not a value slot.
 #[cfg(feature = "declarations")]
 pub struct SenseBlock<D, const START: usize, const N: usize> {
     owner: usize,
@@ -102,7 +97,8 @@ pub struct SenseBlock<D, const START: usize, const N: usize> {
 
 #[cfg(feature = "declarations")]
 impl<D: crate::WireDomain, const START: usize, const N: usize> SenseBlock<D, START, N> {
-    /// Check every name, domain and position once, before the first sample.
+    /// Reject empty or out-of-bounds blocks and mismatched names or domains.
+    /// Writes rely on this check and verify only the writer's owner for addressing.
     pub fn resolve(
         rt: &crate::Runtime,
         names: [&str; N],
@@ -141,7 +137,7 @@ impl<D: crate::WireDomain, const START: usize, const N: usize> SenseBlock<D, STA
 
 #[cfg(feature = "declarations")]
 impl<const START: usize, const N: usize> SenseBlock<crate::Bool, START, N> {
-    /// Encode only Rust booleans, so a fractional signal cannot enter a Boolean slot.
+    /// Write `ZERO` or `ONE`, including Q16 scaling on the integer path.
     #[inline]
     pub fn write(&self, writer: &mut PortWriter<'_>, values: [bool; N]) -> Result<(), HandleError> {
         self.slots(writer)?
@@ -163,7 +159,8 @@ impl<const START: usize, const N: usize> SenseBlock<crate::Count, START, N> {
 
 #[cfg(feature = "declarations")]
 impl<const START: usize, const N: usize> SenseBlock<crate::Level, START, N> {
-    /// Stop at the first invalid level, retaining preceding writes in declaration order.
+    /// Accept every Q16 value. A non-finite `f32` stops the write at that
+    /// field, retaining earlier writes and leaving the rest untouched.
     #[inline]
     pub fn write(
         &self,
@@ -171,7 +168,6 @@ impl<const START: usize, const N: usize> SenseBlock<crate::Level, START, N> {
         values: [Signal; N],
     ) -> Result<(), HandleError> {
         let slots = self.slots(writer)?;
-        // Every i32 is a valid Q16 level. Only f32 has non-finite encodings.
         #[cfg(feature = "signal-f32")]
         if let Some(offset) = values.iter().position(|value| !value.is_finite()) {
             slots[..offset].copy_from_slice(&values[..offset]);

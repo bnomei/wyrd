@@ -1,4 +1,5 @@
-//! Depth / branch settle baselines (Not chains, And door, host tick).
+//! Compare direct frame calls with `tick_once` on the same Not chains.
+//! Only the door benchmark includes host input writes.
 
 #[path = "common.rs"]
 mod common;
@@ -9,7 +10,6 @@ use divan::{black_box, Bencher};
 use wyrd::{tick_once, NullHost};
 use wyrd::{HostTime, ONE};
 
-/// `n` = Not knots (total knots ≈ n + 2).
 #[divan::bench(args = [16, 64, 128])]
 fn settle_not_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_not(n);
@@ -41,7 +41,6 @@ fn settle_and_door(bencher: Bencher) {
     });
 }
 
-/// Host `tick_once` (NullHost) on a Not chain.
 #[divan::bench(args = [16, 64])]
 fn tick_once_not_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_not(n);

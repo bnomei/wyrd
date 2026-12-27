@@ -1,6 +1,5 @@
-# Named local counterparts to the CI validation tiers. `fast` is the default
-# AI iteration path: one canonical engine feature build, with no extra test
-# feature matrices. `quality` and `ci-all` remain explicit gates.
+# `fast` checks the default signal path. `quality` covers the workspace;
+# `ci-all` adds the feature matrix, MSRV, coverage and packaging checks.
 
 default: fast
 
@@ -63,7 +62,7 @@ msrv-no-std:
     cargo +1.75 check -p wyrd-for-games --no-default-features --features "alloc,signal-i32,declarations"
 
 coverage:
-    # A previous run ends with Bevy, whose binary also contains the old core line map.
+    # A previous Bevy run can leave stale core line numbers in the coverage report.
     cargo llvm-cov clean --workspace
     cargo llvm-cov --workspace --exclude wyrd-for-games-bevy --features wyrd-for-games/declarations --ignore-filename-regex '(^|/)crates/wyrd-for-games/src/examples/' --lcov --output-path lcov-f32.info
     bash scripts/check-coverage-source-lines.sh crates/wyrd-for-games/src '(^|/)crates/wyrd-for-games/src/examples/'

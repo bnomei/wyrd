@@ -1,9 +1,8 @@
 //! # D02: Checkpoints and authored starting state
 //!
-//! Save Wyrd's continuation after the host applies a frame, load it into a
-//! completely fresh runtime, and use semantic presets for intentional starts.
-//! The game owns its wider save schema and host effects; Wyrd owns only its
-//! deterministic graph continuation.
+//! Take a checkpoint after the host applies the outbox and before the next
+//! frame begins. Restoring the graph recovers the gate flag but leaves the
+//! outbox empty. The game saves and restores its own world state separately.
 //!
 //! ```
 //! use wyrd::{
@@ -51,9 +50,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Use a checkpoint for an exact midpoint continuation. Use a preset for an
-//! authored, inspectable initial state; presets intentionally cannot set delay
-//! rings, timer cursors, edge history, or RNG stream positions.
+//! A checkpoint resumes a run. A preset starts a new one with chosen values,
+//! here an open gate and a count of three. Presets cannot set delay buffers,
+//! timer cursors, edge history, or RNG stream positions.
 //!
 //! Next: enable `declarations` for Tier E, or return to the [`examples`](crate::examples) index.
 #![cfg_attr(

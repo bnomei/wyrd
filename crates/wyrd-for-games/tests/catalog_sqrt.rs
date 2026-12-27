@@ -1,5 +1,3 @@
-//! Catalog: Sqrt.
-
 mod common;
 
 use common::signal_out_value;

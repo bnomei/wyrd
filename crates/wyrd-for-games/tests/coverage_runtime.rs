@@ -1,5 +1,5 @@
-//! Runtime binding, interning, and diagnostic behavior not covered by the
-//! per-rune loom catalog tests.
+//! Binding can share host path and command IDs across knots without merging
+//! their individual outbox entries.
 
 use wyrd::graph::KnotHandle;
 use wyrd::{

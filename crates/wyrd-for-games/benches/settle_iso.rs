@@ -1,6 +1,7 @@
-//! Isolation sub-benches: separate clear/gather/eval assumptions at scaled N.
+//! Compare graph shapes and input ranges over a full frame, from `begin_frame`
+//! through the outbox read. No benchmark times a single loom phase in isolation.
 //!
-//! Use longer Divan weight for decisions:
+//! For a longer run:
 //!   cargo bench -p wyrd-for-games --bench settle_iso -- --sample-count 300 --min-time 1
 
 #[path = "common.rs"]
@@ -18,7 +19,6 @@ use wyrd::{from_count, HostTime, ONE};
 #[cfg(feature = "signal-i32")]
 use wyrd::{SignalDomain, ZERO};
 
-/// Structural baseline: deep Not chain (gather + Not eval + clear).
 #[divan::bench(args = [64, 128])]
 fn iso_struct_not_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_not(n);
@@ -31,7 +31,7 @@ fn iso_struct_not_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Gather / outbox pressure: wide fan-out of Nots (many SignalOut).
+/// Unlike the serial Not chain, this graph produces `n` output samples per frame.
 #[divan::bench(args = [32, 64])]
 fn iso_gather_fanout(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = fanout_nots(n);
@@ -44,7 +44,6 @@ fn iso_gather_fanout(bencher: Bencher, n: usize) {
     });
 }
 
-/// Eval-heavy: Digitize layer stack (amortized).
 #[divan::bench(args = [64])]
 fn iso_eval_digitize_high_endpoint_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_digitize(n, 8);
@@ -59,7 +58,6 @@ fn iso_eval_digitize_high_endpoint_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Eval-heavy: Sqrt layer stack (amortized).
 #[divan::bench(args = [64])]
 fn iso_eval_sqrt_one_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_sqrt(n);
@@ -74,7 +72,6 @@ fn iso_eval_sqrt_one_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Map stack as lighter eval control vs Digitize/Sqrt.
 #[divan::bench(args = [64])]
 fn iso_eval_map_identity_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_map(n);
@@ -89,7 +86,7 @@ fn iso_eval_map_identity_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// i32-only power-of-two reduced denominator: shift instead of division.
+/// The Level ranges give a slope of 1/2 and keep `ONE` at the upper endpoint.
 #[cfg(feature = "signal-i32")]
 #[divan::bench(args = [64])]
 fn iso_eval_map_shift_high_endpoint_chain(bencher: Bencher, n: usize) {
@@ -105,7 +102,8 @@ fn iso_eval_map_shift_high_endpoint_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// i32-only non-power-of-two reduced denominator: exact general division.
+/// The Count ranges give a slope of 517/5. Only the first Map sees the
+/// midpoint; its result of 480 is outside the next Map's input range.
 #[cfg(feature = "signal-i32")]
 #[divan::bench(args = [64])]
 fn iso_eval_map_general_chain(bencher: Bencher, n: usize) {
@@ -128,7 +126,6 @@ fn iso_eval_map_general_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Rank1: Calc Div chain (const ONE divisor — stresses Q-div / identity path).
 #[divan::bench(args = [64])]
 fn iso_eval_div_by_one_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_calc_div(n);
@@ -143,7 +140,6 @@ fn iso_eval_div_by_one_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Rank4: Clamp+Neg layers.
 #[divan::bench(args = [64])]
 fn iso_eval_clamp_neg_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_clamp_neg(n);
@@ -158,7 +154,6 @@ fn iso_eval_clamp_neg_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Rank5: Compare chain (const rhs).
 #[divan::bench(args = [64])]
 fn iso_eval_compare_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_compare(n);
@@ -173,10 +168,9 @@ fn iso_eval_compare_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Rank7: Delay chain (ring traffic).
 #[divan::bench(args = [32])]
 fn iso_eval_delay_chain(bencher: Bencher, n: usize) {
-    let (_weave, mut rt) = chain_delays(n, 4); // ticks=4 (power-of-two ring)
+    let (_weave, mut rt) = chain_delays(n, 4);
     let id = rt.sense_id("in").unwrap();
     let mut tick = 0u64;
     bencher.counter(ItemsCount::new(1u64)).bench_local(|| {

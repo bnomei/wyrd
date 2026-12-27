@@ -293,8 +293,8 @@ impl Composer {
     /// passes through without creating a knot named `id`.
     ///
     /// Wider lists group adjacent pairs, then up to four results at a time.
-    /// A subgroup can reuse an earlier gate with the same reduction and
-    /// ordered input ports. Each named root still gets its own knot.
+    /// Only subgroups can reuse a gate with the same reduction and ordered
+    /// inputs. The root keeps its own `id`.
     pub fn all(&mut self, id: &str, inputs: &[&BoolWire]) -> Result<BoolWire, BuildError> {
         self.reduce(
             id,
@@ -350,7 +350,8 @@ impl Composer {
         self.unary(id, KnotKind::change(), input)
     }
 
-    /// State latch. Optional inputs map directly to the catalog's optional ports.
+    /// Latch with `priority` breaking ties between `set` and `reset`. A rising
+    /// `toggle` edge flips the latch only if neither control is active.
     pub fn flag(
         &mut self,
         id: impl Into<std::string::String>,
@@ -366,7 +367,8 @@ impl Composer {
         self.typed_output(&knot, "out")
     }
 
-    /// Counter with optional increment, decrement, and reset controls.
+    /// Reset to zero while `reset` is true, then apply rising edges on
+    /// `increment` and `decrement` in that order.
     pub fn counter(
         &mut self,
         id: impl Into<std::string::String>,
@@ -381,7 +383,7 @@ impl Composer {
         self.typed_output(&knot, "count")
     }
 
-    /// Pulse-hold timer started by a boolean edge.
+    /// Hold true for `ticks` settles starting with each rising edge on `start`.
     pub fn pulse_hold(
         &mut self,
         id: impl Into<std::string::String>,
@@ -394,7 +396,8 @@ impl Composer {
         self.typed_output(&knot, "active")
     }
 
-    /// Countdown timer fed by a boolean level.
+    /// Turn on once `feed` has stayed true for `ticks` consecutive settles.
+    /// A false input resets the countdown. At zero ticks the output follows `feed`.
     pub fn fed_countdown(
         &mut self,
         id: impl Into<std::string::String>,
@@ -467,7 +470,7 @@ impl Composer {
         )
     }
 
-    /// Threshold a typed numeric wire into boolean state and edge outputs.
+    /// Set the output at or above `high`. With hysteresis, it clears only below `low`.
     pub fn threshold<D: NumericWireDomain>(
         &mut self,
         id: impl Into<std::string::String>,
@@ -542,7 +545,8 @@ impl Composer {
         self.unary(id, KnotKind::clamp(min, max, D::DOMAIN), input)
     }
 
-    /// Digitize a typed numeric wire into a fixed number of bins.
+    /// Quantize over `ZERO..=ONE` with [`KnotKind::digitize`], which treats
+    /// zero steps as one bin.
     pub fn digitize<D: NumericWireDomain>(
         &mut self,
         id: impl Into<std::string::String>,
@@ -552,7 +556,8 @@ impl Composer {
         self.unary(id, KnotKind::digitize(steps, D::DOMAIN), input)
     }
 
-    /// Random source, optionally bounded by typed wires and gated by a boolean.
+    /// Draw every settle unless `require_gate` is true. In that case validation
+    /// requires a `gate` wire and only rising edges draw a new sample.
     pub fn random<D: NumericWireDomain>(
         &mut self,
         id: impl Into<std::string::String>,
@@ -568,7 +573,7 @@ impl Composer {
         self.typed_output(&knot, "out")
     }
 
-    /// Select between two wires of the same typed domain.
+    /// Select `a` when `select` is false and `b` when it is true.
     pub fn select<D: WireDomain>(
         &mut self,
         id: impl Into<std::string::String>,
@@ -698,7 +703,8 @@ impl Composer {
         self.unary(id, KnotKind::convert(F::DOMAIN, T::DOMAIN), input)
     }
 
-    /// Emit a named host command from a boolean trigger.
+    /// Queue a command with zero payload on each rising edge of `trigger`,
+    /// subject to the frame's emit cap.
     pub fn emit(
         &mut self,
         id: impl Into<std::string::String>,
@@ -743,8 +749,8 @@ impl Composer {
             _ => {}
         }
 
-        // Port equality includes the builder, knot index and catalog slot.
-        // A named root can supply a subgroup but never replaces another root.
+        // Include the builder in the cache key so reuse cannot bypass the
+        // ownership check in `thread`.
         let cached = self.groups.iter().position(|group| {
             group.op == op
                 && group
@@ -852,9 +858,9 @@ impl Composer {
 pub struct ThresholdWires {
     /// Current threshold state.
     pub out: BoolWire,
-    /// One-frame rising threshold crossing.
+    /// True for the settle in which `out` turns on.
     pub crossed_up: BoolWire,
-    /// One-frame falling threshold crossing.
+    /// True for the settle in which `out` turns off.
     pub crossed_down: BoolWire,
 }
 

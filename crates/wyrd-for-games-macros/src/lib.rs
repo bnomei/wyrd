@@ -2,10 +2,10 @@
 
 //! Compile named `weave!` and `pattern!` modules for `wyrd-for-games`.
 //!
-//! The compiler checks names and expression syntax, then emits typed `Composer`
-//! calls. Rust checks wire types. The engine validates the resulting graph at
-//! construction and applies the host's resource limits at bind. Enable
-//! `declarations` on the engine to use these macros.
+//! The macro resolves graph bindings and lowers expressions to `Composer`
+//! calls. Rust checks typed wires. The engine checks explicit catalog ports
+//! and graph structure at construction, then resource limits at bind.
+//! Enable `declarations` on the engine to use these macros.
 
 mod bindings;
 mod expression;
@@ -73,8 +73,8 @@ enum Binding {
     Catalog,
 }
 
-/// A declaration emits straight-line construction code. Only names and types
-/// needed to interpret later references live in the compiler.
+/// Bindings become visible only after their defining expression. Host fields
+/// retain declaration order independently of the symbol table's key order.
 #[derive(Default)]
 struct Graph {
     symbols: BTreeMap<String, Binding>,

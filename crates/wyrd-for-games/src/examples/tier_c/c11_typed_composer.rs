@@ -1,7 +1,7 @@
 //! # C11: Generate topology with typed wires
 //!
-//! Use [`Weave::compose`](crate::Weave::compose) when data generates a graph.
-//! The composer prevents mixing Boolean, level, and count wires.
+//! Build a graph in Rust with [`Weave::compose`](crate::Weave::compose).
+//! The composer uses distinct wire types for Boolean, level, and count signals.
 //!
 //! ```
 //! use wyrd::{tick_once, from_count, from_level, BindOpts, CompareOp, Runtime, ScriptedHost, Weave, ONE};
@@ -34,8 +34,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The composed result is the same validated `Weave` used by declarative
-//! recipes. Prefer semantic helpers; raw knot wiring is the advanced escape
-//! hatch.
+//! `compare_constant` turns a count wire into a Boolean result, while the
+//! level passes through unchanged. The resulting `Weave` binds and ticks
+//! just like one built with `weave!`.
 //!
 //! Next: [`d01_shrine_chamber`](crate::examples::tier_d::d01_shrine_chamber).

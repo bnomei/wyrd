@@ -1,9 +1,7 @@
-//! Closure-scoped typed execution scenarios for [`crate::Recipe`] examples.
+//! Drive a single bound [`crate::Recipe`] and check its current outbox.
 //!
-//! A scenario owns one bound recipe instance and advances it one frame at a
-//! time. Frame writes and expectations take non-capturing selectors over the
-//! current recipe's ports. Consequently a closure cannot pass a port captured
-//! from another bound instance into a frame by accident.
+//! Selectors are function pointers over the instance's ports, so they cannot
+//! capture handles from another instance. The frame closure can capture values.
 
 use crate::foundation::{is_truthy, HostTime, Signal};
 use crate::runtime_impl::error::ScenarioError;
@@ -11,11 +9,8 @@ use crate::runtime_impl::handles::{CmdId, HostPathId, SenseId};
 use crate::runtime_impl::recipe::{Recipe, RecipeInstance};
 use std::string::String;
 
-/// A deterministic, closure-scoped runner for one bound [`Recipe`].
-///
-/// Use [`Scenario::run`] to bind and exercise a recipe without exposing raw
-/// frame plumbing. Applications that need their own host loop can keep using
-/// [`crate::Runtime`] and [`crate::ScriptedHost`] directly.
+/// A sequence of recipe frames starting at tick zero. Check results before
+/// starting the next frame, which clears the outbox.
 pub struct Scenario<R: Recipe> {
     instance: RecipeInstance<R>,
     next_tick: u64,
@@ -23,7 +18,7 @@ pub struct Scenario<R: Recipe> {
 }
 
 impl<R: Recipe> Scenario<R> {
-    /// Bind `R`, run `scenario`, and drop the bound runtime when it returns.
+    /// Bind a fresh instance of `R` for the duration of `run`.
     pub fn run<T>(
         run: impl FnOnce(&mut Self) -> Result<T, ScenarioError>,
     ) -> Result<T, ScenarioError> {
@@ -35,12 +30,10 @@ impl<R: Recipe> Scenario<R> {
         run(&mut scenario)
     }
 
-    /// Configure typed input writes and loom one deterministic frame.
+    /// Write inputs, settle once and advance to the next tick.
     ///
-    /// `write` receives a frame value whose selectors are always evaluated
-    /// against this scenario's ports. Selectors are function pointers rather
-    /// than arbitrary closures, preventing captured handles from another
-    /// recipe instance from entering the frame.
+    /// If `write` fails, the outbox stays empty and earlier writes persist.
+    /// The next attempt uses the same tick without an intervening settle.
     pub fn frame(
         &mut self,
         write: impl FnOnce(&mut Frame<'_, R>) -> Result<(), ScenarioError>,
@@ -58,7 +51,7 @@ impl<R: Recipe> Scenario<R> {
         Ok(())
     }
 
-    /// Assert that the selected output is truthy in the last completed frame.
+    /// Check that the first sample for the selected path is nonzero.
     pub fn expect_truthy(&self, path: fn(&R::Ports) -> HostPathId) -> Result<(), ScenarioError> {
         let path = path(self.instance.ports());
         let actual = self.signal_value(path)?;
@@ -73,7 +66,8 @@ impl<R: Recipe> Scenario<R> {
         }
     }
 
-    /// Assert that the selected output equals `expected` in the last frame.
+    /// Compare the first sample for the selected path with `expected` using
+    /// exact signal equality, including on the `f32` path.
     pub fn expect_value(
         &self,
         path: fn(&R::Ports) -> HostPathId,
@@ -93,7 +87,8 @@ impl<R: Recipe> Scenario<R> {
         }
     }
 
-    /// Assert that the selected command emitted exactly `expected` times.
+    /// Count retained commands with this id across all emit knots. Commands
+    /// dropped by the frame cap do not count.
     pub fn expect_emits(
         &self,
         command: fn(&R::Ports) -> CmdId,
@@ -156,10 +151,7 @@ pub struct Frame<'a, R: Recipe> {
 }
 
 impl<R: Recipe> Frame<'_, R> {
-    /// Write one recipe-owned `SignalIn` for this frame.
-    ///
-    /// The selector must be a non-capturing function over this recipe's ports,
-    /// so a frame closure cannot reuse a handle from another recipe instance.
+    /// Set a held `SignalIn` value. A rejected write leaves that sense unchanged.
     pub fn set(
         &mut self,
         sense: fn(&R::Ports) -> SenseId,

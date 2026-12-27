@@ -1,14 +1,14 @@
 //! Measure 100 independent decisions on one warm, 32-row named weave.
 //!
 //! `eval_100` times typed sense writes, one settle and both output reads per
-//! candidate. Time is per batch; throughput counts decisions. Separate benches
-//! isolate graph construction, binding a prebuilt graph and full setup.
+//! candidate at a fixed host tick. Time is per batch; throughput counts decisions.
+//! Separate benchmarks time graph construction, binding a prebuilt graph and full setup.
 
 use divan::{black_box, counter::ItemsCount, Bencher};
 use wyrd::{weave, BindOpts, HostTime, Runtime};
 
-// A base rate and an override share each cargo/route pair. Multiple cargoes
-// and routes can be eligible, and a waiver must beat an earlier nonzero bid.
+// Several rows can match. A zero-rate waiver must override the earlier
+// rail rate and still count as a match, unlike the zero fallback.
 enum Fact {
     Grain,
     Salt,
@@ -147,7 +147,6 @@ fn eval_100(bencher: Bencher) {
     sample.waiver = true;
     check(sample, 0, true);
 
-    // Score a batch of candidates at one tick. Keep the binding warm across batches.
     let mut index = 0u8;
     bencher.counter(ItemsCount::new(DECISIONS)).bench_local(|| {
         for _ in 0..DECISIONS {

@@ -1,8 +1,7 @@
-//! Closed [`KnotKind`] catalog and related op enums (D-dispatch).
+//! Knots, signal domains and operators available in authored graphs.
 //!
-//! Author and asset form: host path and emit names stay open strings until
-//! bind interns them. Runtime dispatch uses bind-time tags derived from these
-//! variants rather than matching `KnotKind` every settle.
+//! The catalog defines each knot's ports and parameter domains. Binding
+//! resolves host paths and command names and schedules the graph.
 
 use crate::foundation::signal::Signal;
 
@@ -27,10 +26,10 @@ pub enum NumericPath {
     I32Q16,
 }
 
-/// Semantic domain carried by a monomorphic [`Signal`] wire.
+/// Meaning of a wire's [`Signal`] value.
 ///
-/// Domains are graph-time contracts. They do not change the runtime wire
-/// representation selected by `signal-f32` or `signal-i32`.
+/// All domains share one numeric type. The domain determines which values
+/// a host may write and which arithmetic the graph applies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -38,9 +37,9 @@ pub enum NumericPath {
 pub enum SignalDomain {
     /// Exact false/true values (`ZERO`/`ONE`).
     Bool,
-    /// Continuous numeric values.
+    /// Levels are not restricted to the unit interval. The integer path uses Q16.
     Level,
-    /// Whole-number values.
+    /// Unscaled whole numbers in the `i32` range, subject to `f32` precision.
     Count,
 }
 
@@ -87,8 +86,7 @@ pub enum CompareOp {
 impl CompareOp {
     /// Whether this comparison is defined for `domain`.
     ///
-    /// Boolean signals support equality only; numeric domains also support
-    /// ordering comparisons.
+    /// Boolean signals support `Eq` and `Ne`; only numeric domains support ordering.
     pub const fn supports_domain(self, domain: SignalDomain) -> bool {
         !matches!(domain, SignalDomain::Bool) || matches!(self, CompareOp::Eq | CompareOp::Ne)
     }
@@ -99,24 +97,31 @@ impl CompareOp {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum TimerMode {
-    /// Countdown reloaded while the `feed` port stays truthy.
+    /// Count consecutive settles with `feed` true, including the rising edge.
+    /// `active` is true once `ticks` is reached and stays true until `feed`
+    /// goes false, which resets the countdown. At zero ticks, `active` follows `feed`.
     FedCountdown,
-    /// Hold `active` for `ticks` after a rising edge on `start`.
+    /// Each rising edge on `start` restarts a pulse lasting `ticks` settles,
+    /// including that settle. A zero-length pulse never activates.
     PulseHold,
 }
 
-/// Binary arithmetic for [`KnotKind::Calc`] (prefer over path-local `signal_ops`).
+/// Binary arithmetic for [`KnotKind::Calc`].
+///
+/// Counts and Q16 levels saturate at their representable bounds. Floating-point
+/// levels use ordinary `f32` arithmetic except for division by zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum CalcOp {
-    /// Saturating add of `a` and `b`.
+    /// Add `a` and `b`.
     Add,
-    /// Saturating subtract `b` from `a`.
+    /// Subtract `b` from `a`.
     Sub,
-    /// Multiply `a` and `b` (Level saturates; Count truncates toward zero).
+    /// Multiply `a` and `b`. Q16 products round toward negative infinity.
     Mul,
-    /// Divide `a` by `b` (Level float div; Count truncates toward zero).
+    /// Divide `a` by `b`, returning zero for a zero divisor. Counts and Q16
+    /// levels truncate the quotient toward zero.
     Div,
 }
 
@@ -131,15 +136,15 @@ pub enum FlagPriority {
     SetWins,
 }
 
-/// Author / asset knot kind. Host path and emit names stay open strings until bind.
+/// An authored knot and its fixed parameters.
 ///
-/// Closed enum: port tables, validate, and loom dispatch all key off these
-/// variants. Adding a kind requires catalog ports plus runtime eval.
+/// [`crate::ports_of`] lists the available ports. Validation checks the
+/// parameters and wiring together, not when the variant is constructed.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum KnotKind {
-    /// Fixed authored value seeded on `out` before topo eval.
+    /// Fixed value on `out` from the first settle onward.
     Constant {
         /// Domain contract for `out`.
         domain: SignalDomain,
@@ -171,28 +176,32 @@ pub enum KnotKind {
         domain: SignalDomain,
         /// Comparison applied each settle.
         op: CompareOp,
-        /// Domain-encoded fallback when the `rhs` port is unconnected.
+        /// A literal takes precedence over a wired `rhs`. Without a literal,
+        /// `rhs` must be connected.
         rhs_const: Option<Signal>,
     },
-    /// One-tick pulse when `in` rises from falsey to truthy.
+    /// Pulse for one settle when `in` changes from zero to nonzero.
     RisingFromZero,
     /// Set/reset/toggle latch with configurable simultaneous priority.
     Flag {
         /// Tie-break when `set` and `reset` are both truthy in one settle.
         priority: FlagPriority,
-        /// Rising edge on `toggle` flips the latch when true.
+        /// Allow a rising `toggle` edge to flip the latch only when neither
+        /// `set` nor `reset` is active.
         enable_toggle: bool,
     },
-    /// Saturating counter: rising `inc`/`dec`, level `reset` clears to zero.
+    /// Clear to zero while `reset` is true, then apply rising edges on `inc`
+    /// and `dec` in that order. Each update saturates independently.
     Counter,
-    /// Boolean `active` from countdown or pulse-hold rune state.
+    /// Drive `active` from a countdown or a pulse.
     Timer {
-        /// Countdown reload vs pulse-hold behavior.
+        /// Selects the `feed` or `start` input and when `active` is true.
         mode: TimerMode,
         /// Duration in loom settle ticks.
         ticks: u16,
     },
-    /// Ring-buffer delay: `out` lags `in` by `ticks` settle passes.
+    /// Delay `in` by `ticks` settles, initially filling with zero. A zero
+    /// delay passes the input through. A delay does not permit graph cycles.
     Delay {
         /// Delay depth in loom settle ticks.
         ticks: u16,
@@ -204,7 +213,8 @@ pub enum KnotKind {
         /// Operation applied each settle.
         op: CalcOp,
     },
-    /// Linear rescale of `in` across authored input and output ranges.
+    /// Rescale `in` linearly, clamping to the input range. The output range
+    /// may descend. An empty input span yields `out_min`.
     Map {
         /// Numeric domain for `in` and `out`.
         domain: SignalDomain,
@@ -212,9 +222,9 @@ pub enum KnotKind {
         in_min: Signal,
         /// Input range high endpoint (bind-time constant).
         in_max: Signal,
-        /// Output range low endpoint (bind-time constant).
+        /// Output corresponding to `in_min`.
         out_min: Signal,
-        /// Output range high endpoint (bind-time constant).
+        /// Output corresponding to `in_max` for a nondegenerate range.
         out_max: Signal,
     },
     /// Absolute value of `in` in the declared domain.
@@ -229,7 +239,8 @@ pub enum KnotKind {
     },
     /// Multiplex: falsey `sel` → `a`, truthy `sel` → `b`.
     Select,
-    /// Quantize `in` into `steps` bins over the in range, map to the out range.
+    /// Quantize `in` into `steps` bins. One bin yields `out_min`; zero bins
+    /// fail validation. The output range may descend.
     Digitize {
         /// Numeric domain for `in` and `out`.
         domain: SignalDomain,
@@ -239,12 +250,14 @@ pub enum KnotKind {
         in_min: Signal,
         /// Input range high endpoint (bind-time constant).
         in_max: Signal,
-        /// Output range low endpoint (bind-time constant).
+        /// Value of the first bin.
         out_min: Signal,
-        /// Output range high endpoint (bind-time constant).
+        /// Value of the last bin for a nondegenerate range with at least two bins.
         out_max: Signal,
     },
-    /// Gate a continuous signal with optional hysteresis; edge pulse outs.
+    /// Set `out` at or above `high`. With hysteresis, keep it set until
+    /// `in` falls strictly below `low`. `crossed_up` and `crossed_down`
+    /// pulse only on changes to `out`.
     Threshold {
         /// Numeric domain for `in` and threshold constants.
         domain: SignalDomain,
@@ -255,23 +268,25 @@ pub enum KnotKind {
         /// Latch `out` between `low` and `high` instead of a single cutoff.
         use_hysteresis: bool,
     },
-    /// Seeded PRNG sample into `[min, max]` ports; optional rising `gate`.
+    /// Draw from the runtime's shared random stream. Unwired `min` and `max`
+    /// default to zero and one in the selected domain.
     Random {
         /// Numeric domain for sample and range ports.
         domain: SignalDomain,
-        /// Resample only on a rising edge of `gate` when true.
+        /// Require a wired `gate` and draw only on its rising edges, holding
+        /// zero until the first draw. Otherwise draw every settle.
         require_gate: bool,
     },
-    /// Square root of `in` using the declared numeric domain's representation.
+    /// Square root of `in`, returning zero for negative inputs.
     Sqrt {
         /// Numeric domain for `in` and `out`.
         domain: SignalDomain,
     },
     /// Exclusive-or of two boolean inputs into `out`.
     Xor,
-    /// One-tick pulse when `in` falls from truthy to falsey.
+    /// Pulse for one settle when `in` changes from nonzero to zero.
     FallingToZero,
-    /// One-tick pulse when `in` truthiness changes in either direction.
+    /// Pulse for one settle when `in` changes truthiness, not merely magnitude.
     Change,
     /// Saturate `in` between authored `min` and `max`.
     Clamp {
@@ -289,14 +304,15 @@ pub enum KnotKind {
         /// Target domain on `out`.
         to: SignalDomain,
     },
-    /// Write `in` to a host-bound signal path each settle.
+    /// Append a sample of `in` to the outbox each settle, even for a repeated path.
     SignalOut {
         /// Open host path string until bind interns it.
         path: std::string::String,
         /// Expected domain of the host-bound signal.
         domain: SignalDomain,
     },
-    /// Queue a named host command when `trigger` is truthy.
+    /// Queue a command on a rising `trigger` edge if `enable` is true or
+    /// unwired. Disabled edges and those over the frame cap are not retried.
     EmitCommand {
         /// Open command name string until bind interns it.
         name: std::string::String,
@@ -349,7 +365,7 @@ impl KnotKind {
         }
     }
 
-    /// Level-domain constant from an author float (~0..=1).
+    /// Encode a level with [`crate::from_level`] without clamping to `0..=1`.
     pub fn constant_level(value: f32) -> Self {
         KnotKind::Constant {
             domain: SignalDomain::Level,
@@ -384,12 +400,12 @@ impl KnotKind {
         }
     }
 
-    /// Saturating counter rune with default `inc`/`dec`/`reset` ports.
+    /// Saturating counter with optional `inc`, `dec` and `reset` inputs.
     pub fn counter() -> Self {
         KnotKind::Counter
     }
 
-    /// Timer rune with `mode` behavior lasting `ticks` settle passes.
+    /// Timer measured in settles. [`TimerMode`] determines when `active` is true.
     pub fn timer(mode: TimerMode, ticks: u16) -> Self {
         KnotKind::Timer { mode, ticks }
     }
@@ -439,7 +455,8 @@ impl KnotKind {
         KnotKind::Neg { domain }
     }
 
-    /// Digitize with `steps` bins over 0..ONE → 0..ONE. Steps of 0 become 1.
+    /// Use `ZERO..=ONE` for both ranges, with at least one bin. `ONE` is
+    /// `65_536` on the integer path, even for counts.
     pub fn digitize(steps: u16, domain: SignalDomain) -> Self {
         KnotKind::Digitize {
             domain,
@@ -451,7 +468,8 @@ impl KnotKind {
         }
     }
 
-    /// Level thresholds use half-scale hysteresis; Count thresholds use 0/1.
+    /// Hysteresis with `(high, low)` of `(0.5, 0.4)` for levels or `(1, 0)`
+    /// for counts. A latched count must drop below zero to release.
     pub fn threshold_default(domain: SignalDomain) -> Self {
         if domain == SignalDomain::Count {
             return KnotKind::Threshold {

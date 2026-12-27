@@ -1,8 +1,8 @@
 //! # E01: Dispatch a rescue crew
 //!
-//! A launch needs fuel for the round trip. In a storm a sheltered route takes
-//! precedence, even when it earns a lower bid. A closed harbour cancels a bid
-//! with an explicit zero. No available route produces no bid at all.
+//! Each route needs staff and fuel for the round trip. In a storm, a ready
+//! inland route takes precedence over the direct route even if it scores
+//! less. Only a bid that beats `standing` can replace the current assignment.
 //!
 //! ```
 //! use wyrd::{pattern, weave, HostTime};
@@ -67,10 +67,12 @@
 //! # }
 //! ```
 //!
-//! `last` selects the last true row in source order. The optional labels name
-//! the selections in the graph. Each pattern instance gets its own prefix,
-//! such as `inland/reserve`. The host chooses which launches to evaluate and
-//! when to update `standing`. Each `eval` supplies a complete sample, so the
-//! host can evaluate several candidates on the same tick.
+//! `last` selects the last true row in source order. A closed harbour always
+//! matches `cancelled`, so `considered` is true even though the score is zero.
+//! When no row matches, the fallback also scores zero but `considered` is false.
+//!
+//! The optional row labels name selections in the graph. Each pattern instance
+//! gets its own prefix, as in `inland/reserve`. The host can call `eval` with
+//! several candidates on one tick and decides when to update `standing`.
 //!
 //! Next: [E02: Price a delivery](super::e02_delivery_table).

@@ -43,7 +43,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Separate level, edge, and duration explicitly; each knot owns one temporal
-//! responsibility.
+//! `goal` stays true after the second press. `reached` pulses only when
+//! `goal` becomes true, so later presses do not reopen the reward window.
 //!
 //! Next: [`c04_button_cooldown`](super::c04_button_cooldown).

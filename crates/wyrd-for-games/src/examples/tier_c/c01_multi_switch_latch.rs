@@ -1,7 +1,7 @@
 //! # C01: Multi-switch latch
 //!
-//! Open a door after two switches are active together, then keep it open until
-//! an explicit reset.
+//! Latch `door.open` when both switches are active together. Releasing the
+//! switches leaves the signal high until the host supplies `reset`.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, FlagPriority, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE, ZERO};

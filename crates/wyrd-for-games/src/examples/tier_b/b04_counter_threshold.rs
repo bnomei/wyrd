@@ -1,6 +1,7 @@
 //! # B04: Count up to a threshold
 //!
-//! Turn rising input presses into a persistent count and compare it with a goal.
+//! Set `ready` when the counter reaches two presses. The `Gte` comparison
+//! keeps `ready` true for larger counts too.
 //!
 //! ```
 //! use wyrd::{

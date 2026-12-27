@@ -1,7 +1,7 @@
 //! Tier B — reusable patterns and state.
 //!
-//! Expand a named pattern and combine flags, counters, and delays into familiar
-//! game-logic shapes.
+//! Use `pattern!` to reuse a timed pulse. Compare a stateless two-plate door
+//! with flags, counters, and delays that remember earlier frames.
 
 pub mod b01_monostable_pattern;
 pub mod b02_two_plate_door;

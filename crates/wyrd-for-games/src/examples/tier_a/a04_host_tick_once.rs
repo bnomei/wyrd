@@ -28,7 +28,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! `ScriptedHost` makes the boundary visible in tests. A game adapter
-//! implements the same `Host` contract with engine state.
+//! `ScriptedHost` supplies a queued sample for each tick. A game adapter
+//! implements the same [`Host`](crate::Host) contract using engine state.
 //!
 //! Next: [`a05_invalid_map_validation`](super::a05_invalid_map_validation).

@@ -1,7 +1,5 @@
-//! Stable representative workloads for portable runtime performance decisions.
-//!
-//! Keep setup and correctness checks outside timed regions. Counters describe
-//! top-level operations (loom, bind, snapshot, fingerprint, write, or host tick).
+//! Runtime benchmarks count one operation per iteration, except for
+//! `sense_checked_writes`, which counts each write. Fixture checks are untimed.
 
 #[path = "common.rs"]
 mod common;
@@ -28,6 +26,8 @@ fn prime_numeric(rt: &mut Runtime, input: Signal, expected: Signal) -> SenseId {
     sense
 }
 
+/// Time the full frame, including the sense write and single output read,
+/// regardless of how many knots share the input.
 fn bench_numeric(bencher: Bencher, mut rt: Runtime, input: Signal, expected: Signal) {
     let sense = prime_numeric(&mut rt, input, expected);
     let mut tick = 1u64;
@@ -204,7 +204,8 @@ fn state_snapshot_fresh_delay_128x4(bencher: Bencher) {
     });
 }
 
-/// Restore a decoded checkpoint into an existing runtime; exclude parsing and bind.
+/// Reuse one in-memory snapshot and runtime. Only the untimed probe advances
+/// the delay to check that the pending pulse survived restoration.
 #[divan::bench(args = [1, 32_768])]
 fn state_restore_delay(bencher: Bencher, ticks: u16) {
     let (_weave, mut rt) = common::chain_delays(1, ticks);
@@ -288,6 +289,7 @@ fn sense_density_full_loom_64(bencher: Bencher, senses: usize) {
     });
 }
 
+/// Every frame writes all 16 senses. `changed` counts values that flip, not writes.
 #[divan::bench(args = [0, 1, 4, 16])]
 fn activity_layered_lanes(bencher: Bencher, changed: usize) {
     let (_weave, mut rt) = activity_lanes(16, 3);

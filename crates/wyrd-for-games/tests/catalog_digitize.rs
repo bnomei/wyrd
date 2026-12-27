@@ -1,4 +1,5 @@
-//! Digitize: quantize into steps over a range.
+//! Digitize returns `out_min` for a single step or zero input span.
+//! Zero steps and reversed input ranges fail validation instead.
 
 mod common;
 

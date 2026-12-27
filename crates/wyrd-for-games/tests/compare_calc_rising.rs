@@ -1,5 +1,3 @@
-//! Compare rhs_const, Calc, RisingFromZero (step 1.4).
-
 mod common;
 
 use common::{signal_out_truthy, signal_out_value};

@@ -30,7 +30,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Resolve names once after binding, then use dense typed handles on every
-//! frame.
+//! `input` names the knot inside `weave!`; `"in"` is the name the host resolves
+//! after binding. Reuse that handle to write each frame's sample between
+//! `begin_frame` and `loom`.
 //!
 //! Next: [`a04_host_tick_once`](super::a04_host_tick_once).

@@ -1,8 +1,7 @@
 //! Compile a validated [`Weave`] into a plan shared by independent [`Runtime`]s.
 //!
-//! Compilation reuses the weave's resolved threads and checks the host's budget.
-//! [`Schedule`] assigns value slots in execution order. Port rows and delay
-//! storage keep authored knot order so checkpoints do not depend on that schedule.
+//! Value slots follow the execution plan. Checkpoints keep port rows and
+//! delay rings in authored knot order, independent of run grouping.
 
 #![allow(clippy::result_large_err)] // Preserve contextual public BindError payloads.
 
@@ -32,9 +31,8 @@ pub struct BindOpts {
     pub seed: Option<Seed>,
     /// Hard cap on `EmitCommand` outbox entries per frame (default 8).
     ///
-    /// Further emits in the same frame are dropped without panicking. Their
-    /// exact count is exposed through [`Outbox::dropped_emits`] until the next
-    /// [`Runtime::begin_frame`]. A cap of zero drops every emit.
+    /// [`Outbox::dropped_emits`] counts excess commands across all looms
+    /// in the frame. A cap of zero drops every emit.
     pub max_emits_per_tick: u16,
     /// Validate budget (default matches [`Budget::default`]).
     pub budget: Budget,
@@ -50,8 +48,8 @@ impl Default for BindOpts {
     }
 }
 
-/// The host path or command name moves out of the kind into the plan's intern
-/// table. Its dense id identifies the name for effects and checkpoint fingerprints.
+/// Host paths and command names live in the plan's intern tables, not in
+/// `kind`. Checkpoint fingerprints use the names behind these ids.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedKnot {
     pub(crate) kind: KnotKind,
@@ -79,10 +77,8 @@ impl Default for CompileOpts {
 
 /// Immutable executable graph. Clones and fresh runtimes share its compiled tables.
 ///
-/// Compilation checks budgets, interns host names and schedules the validated
-/// connections once. Instantiation allocates only mutable state and outboxes;
-/// no runtime state or host handles are shared. Dropping this value does not
-/// invalidate its instances. Like [`Runtime`], this requires pointer-width atomics.
+/// Each instance owns its state, handles and outbox and can outlive this
+/// value. Like [`Runtime`], this requires pointer-width atomics.
 #[derive(Clone)]
 pub struct CompiledWeave {
     pub(crate) plan: Arc<CompiledPlan>,
@@ -105,26 +101,23 @@ pub(crate) struct CompiledPlan {
     /// Unwired inputs, which hold zero in every loom.
     clear_port_count: usize,
     pub(crate) schedule: Schedule,
-    /// Domain of each SignalIn by knot index; `None` for other kinds. Host writes check it
-    /// here instead of striding the much larger `knots` rows.
+    /// Indexed by knot, not by sense ordinal. Non-`SignalIn` entries are `None`.
     pub(crate) sense_domains: Vec<Option<SignalDomain>>,
 }
 
-/// Bound runtime: shared executable graph and independently owned mutable state.
-///
-/// Sole executable artifact after bind. Sample senses through [`PortWriter`],
+/// One instance of a compiled weave. Sample senses through [`PortWriter`],
 /// settle with [`Self::loom`], then read [`Self::outbox`].
 pub struct Runtime {
     pub(crate) owner: usize,
     pub(crate) plan: Arc<CompiledPlan>,
-    /// Host-fed sense outputs (SignalIn).
+    /// Held inputs by knot index. Writes do not change settled ports until loom.
     pub(crate) sense_values: Vec<Signal>,
     /// Settled outputs followed by scratch slots for deferred choice ports.
     pub(crate) values: Vec<Signal>,
     /// Port rows indexed by `knot * MAX_PORTS + slot`. Current only while
     /// `ports_written`; otherwise the schedule maps ports to `values`.
     pub(crate) port_vals: Vec<Signal>,
-    /// What each knot remembers between looms, by knot index.
+    /// State follows authored knot order, not step order.
     pub(crate) knots: Vec<KnotState>,
     /// Contents of every delay ring. The plan holds the offsets and lengths.
     pub(crate) delay_buf: Vec<Signal>,
@@ -142,8 +135,6 @@ pub struct Runtime {
     pub(crate) state_fingerprint: u64,
 }
 
-/// Memory of one knot. Its kind decides which fields it uses; the others stay
-/// zero. One row per knot lets a step reach all of its state with one lookup.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct KnotState {
     pub(crate) prev_in: Signal,
@@ -169,10 +160,6 @@ fn fnv1a64(data: &[u8]) -> u64 {
     h
 }
 
-/// Convert an authoring-order index to the compact runtime knot id.
-///
-/// Both bind passes use this guard: the first protects name and intern tables,
-/// and the second protects the dense hot-path arrays built from those tables.
 fn dense_knot_id(index: usize, weave_id: &str) -> Result<KnotId, BindError> {
     KnotId::try_from(index).map_err(|_| BindError::CapacityExceeded {
         weave_id: String::from(weave_id),
@@ -181,7 +168,6 @@ fn dense_knot_id(index: usize, weave_id: &str) -> Result<KnotId, BindError> {
     })
 }
 
-/// Intern a SignalOut path while preserving compact host-path ids.
 fn intern_host_path(
     mut path: String,
     path_index: &mut BTreeMap<String, u16>,
@@ -205,7 +191,6 @@ fn intern_host_path(
     Ok(id)
 }
 
-/// Intern an EmitCommand name while preserving compact command ids.
 fn intern_command(
     mut name: String,
     cmd_index: &mut BTreeMap<String, u16>,
@@ -229,7 +214,6 @@ fn intern_command(
     Ok(id)
 }
 
-/// Report a host-size overflow before narrowing the delay buffer to compact offsets.
 fn checked_delay_buffer_len(
     current_len: usize,
     len: usize,
@@ -244,8 +228,7 @@ fn checked_delay_buffer_len(
         })
 }
 
-/// Reserve a knot's ring in the shared delay buffer. Both its start offset
-/// and the total length must fit the runtime's compact representation.
+/// Both the ring offset and the combined length of all delay rings must fit `u16`.
 fn delay_buffer_layout(
     current_len: usize,
     len: usize,
@@ -306,7 +289,6 @@ impl CompiledWeave {
             let id = dense_knot_id(i, &weave_id)?;
             names.push((k.id, id));
 
-            // Resolved endpoint spellings live in the intern tables, not the kind.
             let (path, cmd) = match &mut k.kind {
                 KnotKind::SignalOut { path, .. } => (
                     Some(intern_host_path(
@@ -361,8 +343,8 @@ impl CompiledWeave {
             end += *offset;
             *offset = end;
         }
-        // Fill each row backwards in reverse author order. The cursors finish at
-        // row starts, and the fingerprint still sees the original thread order.
+        // Filling from the end preserves author order within each row and
+        // turns the offsets into row starts. The fingerprint uses `edges`.
         let mut inbound_edges = alloc::vec![Default::default(); edges.len()];
         for edge in edges.iter().rev() {
             let cursor = &mut offsets[usize::from(edge.to)];
@@ -426,8 +408,6 @@ impl CompiledWeave {
                 act_signals,
                 act_emits,
                 knots,
-                // Building from all names at once sorts them instead of inserting
-                // each into the tree.
                 name_to_id: names.into_iter().collect(),
                 path_names,
                 cmd_names,
@@ -499,12 +479,13 @@ impl Runtime {
         .instantiate(opts.seed)
     }
 
-    /// Restore PRNG stream (room retry). Same mix as bind: `seed ^ fnv(weave.id) | 1`.
+    /// Restart the shared random stream using the same seed mix as bind.
+    /// This does not reset gate history or replace a held sample.
     pub fn reseed(&mut self, seed: Seed) {
         self.rng = (seed.0 ^ self.plan.seed_mix) | 1;
     }
 
-    /// Resolve a `SignalIn` author name to a dense sense id (setup only).
+    /// Resolve a `SignalIn` knot name, returning `None` for other knot kinds.
     pub fn sense_id(&self, name: &str) -> Option<SenseId> {
         let knot = self.plan.name_to_id.get(name).copied()?;
         if !matches!(
@@ -615,7 +596,8 @@ impl Runtime {
             .ok_or(HandleError::InvalidCommand { cmd: id })
     }
 
-    /// Start a frame: set tick and clear acts and dropped-emit telemetry.
+    /// Set the host tick and clear the outbox, including the dropped-emit
+    /// count. Held senses and settled ports retain their previous values.
     #[inline]
     pub fn begin_frame(&mut self, time: HostTime) {
         self.tick = time.tick;
@@ -625,7 +607,7 @@ impl Runtime {
         self.dropped_emits = 0;
     }
 
-    /// Borrow for host sense writes (`set_sense` with dense ids only).
+    /// Write held senses without changing the current settled ports.
     #[inline]
     pub fn port_writer(&mut self) -> PortWriter<'_> {
         PortWriter {
@@ -635,7 +617,7 @@ impl Runtime {
         }
     }
 
-    /// Read-only view of acts and dropped-emit telemetry for this frame.
+    /// Borrow this frame's effects without draining them.
     pub fn outbox(&self) -> Outbox<'_> {
         Outbox {
             signals: &self.out_signals,
@@ -687,8 +669,8 @@ impl Runtime {
         Ok(self.port(self.checked_port_index(knot, slot)?))
     }
 
-    /// Read a generated `SignalOut` at slot zero, even when restore cleared the
-    /// outbox. Replacing the runtime invalidates each cached output handle.
+    /// Read port zero, including after restore clears the outbox. The binding
+    /// supplies a `SignalOut` handle; only runtime ownership is checked here.
     #[cfg(feature = "declarations")]
     #[doc(hidden)]
     #[inline]
@@ -710,7 +692,6 @@ impl Runtime {
         }
     }
 
-    /// Value of a knot inside a choice, which loom does not settle.
     #[cold]
     fn hidden_port(&self, slot: usize) -> Signal {
         let mut values = self.values.clone();
@@ -813,7 +794,7 @@ impl Runtime {
         self.plan.clear_port_count
     }
 
-    /// Count all bound threads, including inputs copied directly by a step.
+    /// Count authored threads, excluding private dependencies added by the schedule.
     pub fn inbound_edge_count(&self) -> usize {
         self.plan.inbound_edge_count
     }

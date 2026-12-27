@@ -1,7 +1,6 @@
-//! Shared Weave builders for Divan benches (included via `#[path]`).
-//!
-//! Not a stand-alone bench target (`autobenches = false` in Cargo.toml).
 #![allow(dead_code)] // each bench binary uses a subset of helpers
+
+//! Shared Divan fixtures for comparing weave setup and frame costs.
 
 use wyrd::SignalDomain;
 use wyrd::{
@@ -13,7 +12,7 @@ use wyrd::{
     Budget, KnotDef, Pattern, PatternDef, PatternExportDef, PortRefDef, ThreadDef, Weave, WeaveDef,
 };
 
-/// Raised budgets for deep Not-chains (default hard depth is 16).
+/// Use the same raised limits for deep graphs in bind and instantiate benchmarks.
 pub fn deep_budget() -> Budget {
     Budget {
         max_chain_depth: 512,
@@ -38,7 +37,7 @@ pub fn bind_deep_owned(weave: Weave) -> Runtime {
     .unwrap()
 }
 
-/// Constant → Not × n → SignalOut (total knots ≈ n + 2).
+/// `n` counts only the Not knots, excluding the constant and output.
 pub fn chain_not_weave(n: usize) -> Weave {
     let mut b = Weave::builder("chain").unwrap();
     let mut prev = b
@@ -67,7 +66,6 @@ pub fn chain_not(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Two plates → And → SignalOut (classic door).
 pub fn and_door() -> (Weave, Runtime) {
     let mut b = Weave::builder("door").unwrap();
     let pa = b
@@ -97,7 +95,6 @@ pub fn and_door() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Map → Digitize → SignalOut (catalog math).
 pub fn map_digitize_chain() -> (Weave, Runtime) {
     let mut b = Weave::builder("md").unwrap();
     let k_in = b
@@ -145,7 +142,6 @@ pub fn map_digitize_chain() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn pair → Calc(Add) → Abs → SignalOut.
 pub fn calc_abs_chain() -> (Weave, Runtime) {
     let mut b = Weave::builder("ca").unwrap();
     let k_a = b
@@ -191,7 +187,7 @@ pub fn calc_abs_chain() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Delay(n) → SignalOut.
+/// Vary one ring's length without changing the number of knots.
 pub fn delay_chain(ticks: u16) -> (Weave, Runtime) {
     let mut b = Weave::builder("dl").unwrap();
     let k_in = b
@@ -212,7 +208,6 @@ pub fn delay_chain(ticks: u16) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Gated Random → SignalOut (seeded).
 pub fn random_gated() -> (Weave, Runtime) {
     let mut b = Weave::builder("rnd").unwrap();
     let k_g = b
@@ -242,7 +237,7 @@ pub fn random_gated() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Threshold → SignalOut (no hysteresis).
+/// Observe only the default threshold's gate, not its crossing pulses.
 pub fn threshold_simple() -> (Weave, Runtime) {
     let mut b = Weave::builder("th").unwrap();
     let k_in = b
@@ -265,7 +260,7 @@ pub fn threshold_simple() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Wide fan-out: one Constant → n Not → each SignalOut (stress gather / outbox).
+/// Each branch has its own SignalOut, so fan-out and outbox size grow together.
 pub fn fanout_nots(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("fo").unwrap();
     let source = b
@@ -316,12 +311,12 @@ fn bind_scaled(weave: &Weave, extra: impl FnOnce(&mut Budget)) -> Runtime {
     .unwrap()
 }
 
-/// SignalIn → Map × n → SignalOut (identity-ish linear map).
+/// Identity control for the range-changing Map chains.
 pub fn chain_map(n: usize) -> (Weave, Runtime) {
     chain_map_ranges(n, SignalDomain::Level, ZERO, ONE, ZERO, ONE)
 }
 
-/// SignalIn → Map × n → SignalOut with one bind-time map plan shape.
+/// Each Map uses the same ranges but receives the previous knot's result.
 pub fn chain_map_ranges(
     n: usize,
     domain: SignalDomain,
@@ -360,7 +355,6 @@ pub fn chain_map_ranges(
     (weave, rt)
 }
 
-/// SignalIn → Digitize × n → SignalOut.
 pub fn chain_digitize(n: usize, steps: u16) -> (Weave, Runtime) {
     let mut b = Weave::builder("cdig").unwrap();
     let mut prev = b
@@ -397,10 +391,8 @@ pub fn chain_digitize(n: usize, steps: u16) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Calc(Mul) × n with shared Constant(ONE) on every `b` port.
-///
-/// Uses **level** `ONE` so Q-mul stays non-zero under `signal-i32` (`ONE*ONE=ONE`).
-/// Whole-count mul would collapse to 0 on i32 (documented dual-path trap).
+/// All multipliers share the Level identity `ONE`. On `signal-i32`,
+/// `from_count(1)` represents one Count, not a unit Level.
 pub fn chain_calc_mul(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("cmul").unwrap();
     let mut prev = b
@@ -442,7 +434,6 @@ pub fn chain_calc_mul(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Sqrt × n → SignalOut (feed positive levels).
 pub fn chain_sqrt(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("csqrt").unwrap();
     let mut prev = b
@@ -467,7 +458,7 @@ pub fn chain_sqrt(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Delay(ticks) × n → SignalOut (ring traffic scales with n).
+/// The serial delay path needs a budget of at least `n * ticks`.
 pub fn chain_delays(n: usize, ticks: u16) -> (Weave, Runtime) {
     let mut b = Weave::builder("cdel").unwrap();
     let mut prev = b
@@ -495,11 +486,8 @@ pub fn chain_delays(n: usize, ticks: u16) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Puzzle-kit weave: Counter, Flag, PulseHold, FedCountdown + Rising edge.
-///
-/// Senses: `start` (edge into rising/flag/pulse), `feed` (fed timer + flag reset),
-/// and benchmark-only `reset` (counter reset, allowing repeatable cycles).
-/// Outs: `count`, `flag`, `pulse`, `fed`.
+/// `feed` drives both the flag's reset input and the countdown. A separate counter
+/// reset lets the benchmark repeat the cycle without rebinding.
 pub fn stateful_kit() -> (Weave, Runtime) {
     let mut b = Weave::builder("kit").unwrap();
     let k_start = b
@@ -519,7 +507,7 @@ pub fn stateful_kit() -> (Weave, Runtime) {
     let k_pulse = b
         .knot("pulse", KnotKind::timer(TimerMode::PulseHold, 2))
         .unwrap();
-    // ticks=2 so a 4-phase script with two consecutive feed-high samples can arm active.
+    // The cycle holds `feed` high for exactly two looms, enough to reach `active`.
     let k_fed = b
         .knot("fed", KnotKind::timer(TimerMode::FedCountdown, 2))
         .unwrap();
@@ -573,12 +561,12 @@ pub fn stateful_kit() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Shared gate → n EmitCommand (raise max_emits_per_tick).
+/// Retain the entire burst so the settle benchmark sees all `n` commands.
 pub fn emit_storm(n: usize) -> (Weave, Runtime) {
     bind_emit_storm(n, (n as u16).saturating_add(1).max(8))
 }
 
-/// Shared gate → n EmitCommand authored graph, before bind policy is applied.
+/// One rising edge triggers every command, regardless of the cap chosen at bind.
 pub fn emit_storm_weave(n: usize) -> Weave {
     let mut b = Weave::builder("em").unwrap();
     let gate = b
@@ -596,7 +584,6 @@ pub fn emit_storm_weave(n: usize) -> Weave {
     b.build().unwrap()
 }
 
-/// Bind an Emit storm with an explicit retained-per-frame cap.
 pub fn bind_emit_storm(n: usize, cap: u16) -> (Weave, Runtime) {
     let weave = emit_storm_weave(n);
     let mut budget = deep_budget();
@@ -614,7 +601,7 @@ pub fn bind_emit_storm(n: usize, cap: u16) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Count Map pairs whose general affine transform and inverse keep midpoint work live.
+/// Alternating ranges keep each Map at its midpoint: 5 → 480 → 5.
 pub fn map_general_cycle(pairs: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("map-general-cycle").unwrap();
     let mut prev = b
@@ -653,7 +640,7 @@ pub fn map_general_cycle(pairs: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Count Mul-by-three / Div-by-three pairs that return to the same non-identity value.
+/// Each pair maps 7 → 21 → 7, avoiding both unit operands and repeated growth.
 pub fn mul_div_cycle(pairs: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("mul-div-cycle").unwrap();
     let mut prev = b
@@ -706,7 +693,7 @@ fn bind_parallel(weave: &Weave, fan_out: usize) -> Runtime {
     })
 }
 
-/// One Count sense fans into independent midpoint Digitize knots.
+/// Fan out the midpoint so each Digitize sees 35, not the preceding result of 40.
 pub fn parallel_digitize(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("parallel-digitize").unwrap();
     let input = b
@@ -743,7 +730,7 @@ pub fn parallel_digitize(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// One Count sense fans into independent non-perfect-square Sqrt knots.
+/// Fan out the same non-square Count rather than taking successive roots.
 pub fn parallel_sqrt(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("parallel-sqrt").unwrap();
     let input = b
@@ -812,7 +799,7 @@ pub fn sense_bank(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Fixed-size graph varying the share of Sense tags versus evaluated Counter tags.
+/// Trade disconnected counters for host inputs while keeping the knot count fixed.
 pub fn sense_density(total: usize, senses: usize) -> (Weave, Runtime) {
     assert!(senses <= total);
     let mut b = Weave::builder("sense-density").unwrap();
@@ -828,7 +815,7 @@ pub fn sense_density(total: usize, senses: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Independent lanes provide a stable low/high activity workload without changing topology.
+/// Independent Not chains let the host vary how many inputs change on a fixed graph.
 pub fn activity_lanes(lanes: usize, depth: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("activity-lanes").unwrap();
     for lane in 0..lanes {
@@ -858,7 +845,7 @@ pub fn activity_lanes(lanes: usize, depth: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Calc(Div) × n with shared ONE divisor (non-zero dual-path).
+/// Match the shared Level operand and fan-out of `chain_calc_mul`.
 pub fn chain_calc_div(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("cdiv").unwrap();
     let mut prev = b
@@ -900,7 +887,7 @@ pub fn chain_calc_div(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Rising / Falling / Change → three SignalOuts.
+/// Rising, falling and change detectors observe the same input history.
 pub fn edges_pack() -> (Weave, Runtime) {
     let mut b = Weave::builder("edg").unwrap();
     let k_in = b
@@ -937,12 +924,11 @@ pub fn edges_pack() -> (Weave, Runtime) {
     let to = b.input(&k_oc, "in").unwrap();
     b.connect(from, to).unwrap();
     let weave = b.build().unwrap();
-    // Fan-out 3 from `in` fits default max_fan_out (8).
     let rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
     (weave, rt)
 }
 
-/// Or(2), Xor, Select with constants + SignalIn sel/a.
+/// Or and Xor share `a` and `b`; `sel` chooses between two constant values.
 pub fn logic_pack() -> (Weave, Runtime) {
     let mut b = Weave::builder("log").unwrap();
     let k_a = b
@@ -1007,7 +993,7 @@ pub fn logic_pack() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → (Neg → Clamp) × n layers → Out.
+/// `n` counts Neg/Clamp pairs, not individual knots.
 pub fn chain_clamp_neg(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("ccl").unwrap();
     let mut prev = b
@@ -1049,7 +1035,7 @@ pub fn chain_clamp_neg(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// SignalIn → Compare(Gte, rhs_const=0) × n → Out.
+/// Only the first knot tests `Count >= 0`. Later comparisons test `Bool == ONE`.
 pub fn chain_compare(n: usize) -> (Weave, Runtime) {
     let mut b = Weave::builder("ccmp").unwrap();
     let mut prev = b
@@ -1081,7 +1067,7 @@ pub fn chain_compare(n: usize) -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// OnStart → SignalOut (first-frame pulse; low value as ongoing bench).
+/// Return a fresh runtime with the OnStart pulse still pending.
 pub fn onstart_out() -> (Weave, Runtime) {
     let mut b = Weave::builder("ons").unwrap();
     let k_s = b.knot("s", KnotKind::OnStart).unwrap();
@@ -1096,7 +1082,7 @@ pub fn onstart_out() -> (Weave, Runtime) {
     (weave, rt)
 }
 
-/// Small authored graph used for bind-cost benches (not deep).
+/// Shared input for comparing clone, bind and instantiate on the same graph.
 pub fn small_authored_weave() -> Weave {
     let mut b = Weave::builder("bind_me").unwrap();
     let k_in = b
@@ -1139,7 +1125,7 @@ pub fn small_authored_weave() -> Weave {
     b.build().unwrap()
 }
 
-/// Chamber-scale fixture used by the host-boundary benchmark.
+/// The host applies two signal paths and an edge-triggered command.
 pub fn shrine_chamber_weave() -> Weave {
     wyrd::weave! {
         id: "shrine-chamber";
@@ -1161,7 +1147,7 @@ pub fn shrine_chamber_weave() -> Weave {
     .unwrap()
 }
 
-/// Monostable pattern (RisingFromZero → PulseHold).
+/// One rising edge starts a two-tick pulse.
 pub fn monostable_pattern() -> Pattern {
     Pattern::try_from(PatternDef {
         id: "pat.mono".into(),
@@ -1189,7 +1175,7 @@ pub fn monostable_pattern() -> Pattern {
     .unwrap()
 }
 
-/// Expand monostable only (no Runtime). Returns expanded knot count.
+/// Count the whole built weave, including the parent trigger and sink.
 pub fn expand_monostable_once() -> usize {
     let p = monostable_pattern();
     let mut b = Weave::builder("expand-bench").unwrap();
@@ -1209,7 +1195,6 @@ pub fn expand_monostable_once() -> usize {
     b.build().unwrap().knots().len()
 }
 
-/// Parent: SignalIn + include monostable + SignalOut → ready-to-bind Weave.
 pub fn weave_with_monostable_include() -> Weave {
     let pat = monostable_pattern();
     let mut b = Weave::builder("lvl").unwrap();

@@ -104,8 +104,8 @@ struct RuntimeStateData {
     sense_values: Vec<Signal>,
     port_vals: Vec<Signal>,
     knots: Vec<KnotState>,
-    /// Original lengths in [`KnotState::ARRAYS`] order. Packing fields into
-    /// rows must not hide a truncated array from restore or reserialization.
+    /// Decoding pads rows to the longest array. Keep the original lengths
+    /// so restore and reserialization still see truncated arrays.
     knot_entries: [usize; KnotState::ARRAYS.len()],
     delay_buf: Vec<Signal>,
     tick: u64,
@@ -114,7 +114,7 @@ struct RuntimeStateData {
 }
 
 impl KnotState {
-    /// The save format stores each field as its own array.
+    /// Field order for `knot_entries` and restore diagnostics.
     const ARRAYS: [&'static str; 7] = [
         "prev_in",
         "prev_dec",
@@ -219,11 +219,11 @@ pub enum RuntimeStateEntry {
         /// Current latch state.
         value: bool,
     },
-    /// A Counter or Random cached sample backing state.
+    /// The counter's integer state before conversion to the wire representation.
     Counter {
-        /// Authored Counter or Random knot name.
+        /// Authored Counter knot name.
         knot: String,
-        /// Whole-number backing value.
+        /// Exact count, even if the `f32` output rounds it.
         value: i32,
     },
     /// Timer remaining loom ticks.
@@ -262,14 +262,15 @@ pub enum RuntimeStateEntry {
     Random {
         /// Authored Random knot name.
         knot: String,
-        /// Last emitted random sample.
+        /// Last random sample, or zero before the first draw.
         last_sample: Signal,
         /// Whether the xorshift stream position is intentionally omitted.
         stream_is_opaque: bool,
     },
 }
 
-/// Read-only semantic checkpoint report.
+/// Named values for inspection, not a restorable checkpoint. The report
+/// omits internal state such as the position in the random stream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeStateReport {
     /// Checkpoint format version.
@@ -284,8 +285,8 @@ pub struct RuntimeStateReport {
     pub entries: Vec<RuntimeStateEntry>,
 }
 
-/// The wire format keeps separate arrays in authored knot order. Serialization
-/// borrows columns from packed rows; decoding owns the arrays until it combines them.
+/// Checkpoints store one array per knot field in authored knot order,
+/// independent of the in-memory layout of [`KnotState`].
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -348,7 +349,6 @@ impl serde::Serialize for SignalWords<'_> {
     }
 }
 
-/// One field of every knot, written as an array.
 #[cfg(feature = "serde")]
 struct KnotArray<'a, T>(&'a [KnotState], fn(&KnotState) -> T);
 
@@ -569,11 +569,9 @@ impl Runtime {
             },
         ))
     }
-    /// Bind a completely fresh runtime and atomically restore a checkpoint.
-    ///
-    /// This is the recommended disk-load path. The returned runtime has an
-    /// empty outbox: effects from the checkpoint frame were already applied by
-    /// the host before it was saved.
+    /// Bind a fresh runtime and restore a compatible checkpoint. Resolve new
+    /// handles for this instance. The checkpoint supplies the random stream
+    /// regardless of the bind seed, and the outbox starts empty.
     pub fn bind_restored(
         weave: crate::authoring::Weave,
         opts: crate::runtime_impl::bind::BindOpts,
@@ -683,8 +681,6 @@ impl Runtime {
         self.write_port_rows(&state.data.port_vals);
         self.knots.copy_from_slice(&state.data.knots);
         self.delay_buf.copy_from_slice(&state.data.delay_buf);
-        // Effects are deliberately ephemeral. A disk load starts with an
-        // empty outbox so a host never applies a prior frame twice.
         self.out_signals.clear();
         self.out_emits.clear();
         self.dropped_emits = 0;
@@ -919,9 +915,8 @@ impl Runtime {
     }
 }
 
-/// Identify the executable contract independently of run order and storage layout.
-/// Hash resolved edges in author order. The weave id contributes its seed mix;
-/// the instance's random stream belongs to the checkpoint itself.
+/// Checkpoint compatibility depends on authored knot and thread order, not
+/// scheduled runs. The weave id contributes its seed mix, not the instance seed.
 pub(crate) fn runtime_fingerprint_for(
     knots: &[ResolvedKnot],
     edges: &[Edge],
@@ -969,8 +964,7 @@ fn first_nonfinite(values: &[f32]) -> Option<usize> {
     let chunks = values.chunks_exact(WORDS);
     let tail = chunks.remainder();
     for (index, chunk) in chunks.enumerate() {
-        // No per-word early exit in full valid chunks. Search in order only
-        // when the reduction fails, so the diagnostic keeps its exact index.
+        // Restore diagnostics need the first invalid index, not just the chunk.
         if !chunk.iter().fold(true, |ok, value| ok & value.is_finite()) {
             return chunk
                 .iter()

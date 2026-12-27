@@ -1,18 +1,17 @@
-//! Dense runtime identifiers after validate/bind (D-id-space).
+//! Graph indices, host time and the seed for a runtime's random stream.
 //!
-//! These are not engine `Entity` handles. Author graphs use string knot and
-//! host-path names; bind interns them into the compact ids here so host sample
-//! and apply never look up strings on the hot path.
+//! Converting from `usize` checks only the integer width. Unlike the handles
+//! returned by [`crate::Runtime`], these indices carry no owner or bounds.
 
-/// Dense knot index after validate/bind.
+/// Knot index in [`crate::Weave::knots`] order, not execution order.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct KnotId(u16);
 
-/// Port within a knot's closed catalog table (D-port-schema).
+/// Index into a knot kind's [`crate::ports_of`] table.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct PortSlot(u8);
 
-/// Optional diagnostics / tooling id (not used on the settle hot path).
+/// Thread index for diagnostics and tooling.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct ThreadId(u16);
 
@@ -20,10 +19,11 @@ pub struct ThreadId(u16);
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct Seed(pub u64);
 
-/// Core time: discrete tick only (`dt` stays host-side).
+/// Host frame label. Timers and delays advance once per [`crate::Runtime::loom`]
+/// call, even when the host repeats a tick or skips ahead.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct HostTime {
-    /// Discrete frame index passed to [`Runtime::begin_frame`](crate::runtime_impl::bind::Runtime::begin_frame).
+    /// Frame index passed to [`crate::Runtime::begin_frame`].
     pub tick: u64,
 }
 
@@ -63,7 +63,7 @@ impl KnotId {
 }
 
 impl PortSlot {
-    /// Construct a slot from a catalog-sized `u8`; the raw field remains private.
+    /// Construct a slot without checking that it exists on a particular kind.
     pub const fn new(value: u8) -> Self {
         Self(value)
     }

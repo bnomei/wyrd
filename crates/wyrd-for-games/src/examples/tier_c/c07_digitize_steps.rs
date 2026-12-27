@@ -1,6 +1,6 @@
 //! # C07: Digitize into steps
 //!
-//! Quantize a continuous level into a small number of stable bins.
+//! Use `Digitize` to quantize a lever or dial into discrete steps.
 //!
 //! ```
 //! use wyrd::{
@@ -35,7 +35,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Digitize is useful for levers, dials, and other continuous inputs that map
-//! onto discrete puzzle states.
+//! `bin` is still a `Level`, not a `Count` index. The output range determines
+//! the values at the two ends of the dial.
 //!
 //! Next: [`c08_on_start_once`](super::c08_on_start_once).

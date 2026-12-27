@@ -1,9 +1,7 @@
-//! Shared Wyrd vocabulary: monomorphic [`Signal`], dense runtime ids, closed
-//! port tables, and the author-facing [`KnotKind`] catalog.
+//! Signal encoding, graph indices and the [`KnotKind`] port catalog shared
+//! by authoring, validation and execution.
 //!
-//! This library is always `#![no_std]` and forbids `unsafe`. Use the `signal-f32`
-//! or `signal-i32` feature for the wire numeric path; enable exactly one.
-//! Author graphs with open string host paths; bind later interns them.
+//! Select exactly one wire representation: `signal-f32` or `signal-i32`.
 
 pub(crate) mod ids;
 pub(crate) mod kind;
@@ -15,11 +13,10 @@ pub use kind::{CalcOp, CompareOp, FlagPriority, KnotKind, NumericPath, SignalDom
 pub use ports::{port_domain, port_slot, ports_of, PortDir, PortDomain, PortInfo};
 pub use signal::{from_bool, from_count, from_level, is_truthy, Signal, ONE, ZERO};
 
-/// Path-local arithmetic on [`Signal`] (prefer `Calc` knots inside Weaves).
+/// Arithmetic on raw [`Signal`] values, without a graph domain.
 ///
-/// These ops implement the dual numeric path (f32 mul/div vs i32 Q16). Graphs
-/// should express math with `KnotKind::Calc` so bind can specialize dispatch;
-/// host and test code may call these helpers when topology is not involved.
+/// On `signal-i32`, multiplication and division assume Q16 levels, not
+/// unscaled counts. Use [`KnotKind::Calc`] for domain-aware graph arithmetic.
 pub mod signal_ops {
     pub use super::signal::{div, mul, sat_add, sat_sub};
 }

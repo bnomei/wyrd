@@ -1,9 +1,7 @@
-//! Execute a bound graph's scheduled runs for one deterministic settle.
+//! Settle a bound graph from the current sense values.
 //!
-//! A regular loom copies stored senses by slot. A named `eval` copies the
-//! complete sense row at once. Both paths settle state once, even for
-//! losing choice rows, then collect commands and signals in their respective
-//! topological orders. Only pure intermediates can wait for port inspection.
+//! Even losing choice rows advance their stateful knots. Only pure
+//! intermediates can wait until a port read or checkpoint needs them.
 
 #[cfg(test)]
 use crate::foundation::SignalDomain;
@@ -35,8 +33,6 @@ impl Runtime {
     /// single frame can grow the buffers.
     pub fn loom(&mut self) {
         let schedule = &self.plan.schedule;
-        // Copy as wide as the choice scans read. A narrower store would delay a
-        // wider load of the same slots.
         for &(kid, slot) in &schedule.sense_groups {
             let (kid, slot) = (usize::from(kid), slot as usize);
             self.values[slot..slot + LANES].copy_from_slice(&self.sense_values[kid..kid + LANES]);
@@ -47,7 +43,7 @@ impl Runtime {
         self.settle();
     }
 
-    /// Settle all other knots from sense values already in their slots.
+    /// Both `loom` and generated `eval` must populate the sense slots first.
     fn settle(&mut self) {
         let schedule = &self.plan.schedule;
         if schedule.pure {
@@ -57,8 +53,6 @@ impl Runtime {
             self.settle_stateful();
         }
         let schedule = &self.plan.schedule;
-        // SignalOut has no readers or edge history, so sampling its settled
-        // inputs here is sufficient.
         let samples = schedule
             .signal_outs
             .iter()
@@ -72,7 +66,6 @@ impl Runtime {
         self.phase = 2;
     }
 
-    /// Settle a graph with state or commands.
     #[inline]
     fn settle_stateful(&mut self) {
         let mut state = LoomState {
@@ -87,9 +80,7 @@ impl Runtime {
         }
     }
 
-    /// Append a command for every enabled trigger that rises. Disabled and over-cap
-    /// triggers still consume the edge. Out of line, so that graphs without
-    /// commands pay for one test only.
+    /// A rising edge is consumed even when the command is disabled or over the cap.
     #[inline(never)]
     fn emit(&mut self) {
         for emit in &self.plan.schedule.emits {
@@ -110,11 +101,10 @@ impl Runtime {
     }
 }
 
-/// Evaluate a named weave from one complete sample of its `S` senses.
+/// Runtime-local output slots for a named weave's `eval`.
 ///
-/// The declaration compiler caches `O` output slots for immediate reads after
-/// settling. Persistent bindings use [`Runtime::signal_input`] instead because
-/// a restored checkpoint can supply port values without running the graph.
+/// Read these slots immediately after settling. Persistent bindings use
+/// [`Runtime::signal_input`] because restore replaces port rows, not slots.
 #[cfg(feature = "declarations")]
 pub struct Evaluation<const S: usize, const O: usize> {
     owner: usize,
@@ -123,11 +113,10 @@ pub struct Evaluation<const S: usize, const O: usize> {
 
 #[cfg(feature = "declarations")]
 impl<const S: usize, const O: usize> Evaluation<S, O> {
-    /// Look up the `SignalOut` knots by name, once per runtime.
+    /// Resolve `SignalOut` names in declaration order.
     ///
-    /// The leading row must cover every sense and no other knot. This gives
-    /// sense `i` value slot `i + 1`. Reject a mismatched row or a non-output
-    /// endpoint here, before a caller can use the cached slots.
+    /// Reject non-output knots or a graph whose `SignalIn` knots are not
+    /// exactly the first `S` knots. Sense `i` then occupies value slot `i + 1`.
     pub fn resolve(rt: &Runtime, outputs: [&str; O]) -> Result<Self, crate::RecipeResolveError> {
         let senses = &rt.plan.sense_domains;
         if S > senses.len()
@@ -160,8 +149,8 @@ impl<const S: usize, const O: usize> Evaluation<S, O> {
         })
     }
 
-    /// Settle once after a successful sample. On error, keep the accepted
-    /// prefix of the sample without changing the last settled ports.
+    /// Sample the owning runtime's stored senses and settle once on success.
+    /// A sampling error preserves earlier writes without changing settled ports.
     #[inline]
     pub fn run(
         &self,
@@ -171,8 +160,6 @@ impl<const S: usize, const O: usize> Evaluation<S, O> {
         if self.owner != rt.owner {
             return Err(HandleError::ForeignRuntime { handle: "knot" });
         }
-        // A rejected field leaves earlier writes in the stored senses. Only
-        // a complete sample replaces the settled slots, in one contiguous copy.
         sample(&mut rt.port_writer())?;
         rt.values[1..][..S].copy_from_slice(&rt.sense_values[..S]);
         rt.settle();
@@ -180,8 +167,6 @@ impl<const S: usize, const O: usize> Evaluation<S, O> {
     }
 }
 
-/// Disjoint execution borrows keep immutable table access independent of writes.
-/// This view owns no storage and never clones the plan's Arc.
 struct LoomState<'a> {
     values: &'a mut [Signal],
     knots: &'a mut [KnotState],
@@ -190,8 +175,6 @@ struct LoomState<'a> {
 }
 
 impl LoomState<'_> {
-    // `Runtime::settle_stateful` is its only production caller. Without LTO the two can land in
-    // separate codegen units, and every state access then goes through `LoomState` in memory.
     #[inline]
     fn settle(&mut self, schedule: &Schedule) {
         for &(kid, slot) in &schedule.on_starts {
@@ -212,8 +195,6 @@ impl LoomState<'_> {
         }
     }
 
-    /// Settle one knot outside a pure run. Unwired inputs read slot zero, so
-    /// tags record the optional wiring that must not look like a zero.
     #[inline]
     fn settle_step(&mut self, step: &Step) {
         let state = &mut self.knots[usize::from(step.kid)];
@@ -365,8 +346,7 @@ impl LoomState<'_> {
                 };
                 let prev = core::mem::replace(&mut state.prev_in, in2);
                 let rising = !is_truthy(prev) && is_truthy(in2);
-                // A gated draw holds the sample's raw bits in the knot's
-                // counter field, including for floating-point signals.
+                // Random knots reuse the counter for the last draw's raw bits.
                 if rising || !require_gate {
                     let u = next_rng_u32(self.rng);
                     let o = match tag {
@@ -487,7 +467,6 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    /// Like [`Self::each`] with one input, and a plan for each operation.
     #[inline(always)]
     fn planned<P: Copy>(&self, table: &[(u32, P)], apply: impl Fn(P, Signal) -> Signal) {
         let (first, len) = (self.run.start as usize, self.run.len as usize);
@@ -496,7 +475,8 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    /// Scan for the winning rows, and copy their values with a third output.
+    /// Both scan kinds write a row index and a match bit. Only `Table` also
+    /// writes the selected value, which can be the fallback.
     #[inline(always)]
     fn scan<const OUTPUTS: usize>(&self, masks: &[[u32; LANES]]) {
         let mut operands = &self.operands[self.run.start as usize..];
@@ -506,8 +486,7 @@ impl<'a> Sweep<'a> {
             let (blocks, rest) = rest.split_at(blocks as usize);
             operands = rest;
             let row = self.first_row(rows, blocks, &masks[first_mask as usize..]);
-            // The row is a private index, never a numeric signal. Picks read
-            // its bits directly; only the separate match bit can reach a port.
+            // Picks read the private index as raw bits, not as a Count signal.
             outputs[0].set(from_bits(row));
             outputs[1].set(from_bool(row != rows));
             if OUTPUTS == 3 {
@@ -533,7 +512,8 @@ impl<'a> Sweep<'a> {
                 }
             }
             let rows = !failed.into_iter().fold(0, |all, failed| all | failed);
-            // An empty last word has as many trailing zeros as rows.
+            // If all rows fail, the first padding bit survives. With no
+            // padding, trailing_zeros(0) gives the full word width instead.
             let row = first + rows.trailing_zeros();
             first += WORD_BITS as u32;
             if rows != 0 || first >= count {
@@ -995,11 +975,10 @@ mod sqrt_f32_tests {
     }
 }
 
-/// Floor square root of `n < 2^48`, enough for a Level times `ONE`.
+/// Floor square root of `n < 2^48`, enough for a Q16 level times `ONE`.
 ///
-/// The table estimate of `1 / sqrt(n)` takes one Newton step. Subtracting 2 keeps it below
-/// the true value, so the product is the root or one less and a single comparison settles it.
-/// Nothing divides, because constrained 32-bit targets divide 64-bit values in software.
+/// The final check can only round up by one. Bias the reciprocal square
+/// root down after the Newton step so the estimate cannot overshoot.
 #[cfg(feature = "signal-i32")]
 #[inline]
 fn isqrt_u48(n: u64) -> u64 {
@@ -1020,7 +999,7 @@ fn isqrt_u48(n: u64) -> u64 {
     }
 }
 
-/// Floor square root of `n`. The table estimate alone is within one of the root here.
+/// For 32-bit inputs the initial root estimate needs at most one increment.
 #[cfg(feature = "signal-i32")]
 #[inline]
 fn isqrt_u32(n: u32) -> u32 {
@@ -1061,9 +1040,8 @@ const fn isqrt_by_bits(mut n: u64) -> u64 {
     root
 }
 
-/// Start value (upper 20 bits) and slope (lower 12) of each line, by the top byte of `m`.
-/// Of the entries below 64 only the first is used, for zero; the full 256 let a mask replace
-/// the bounds check.
+/// The top byte of normalized `m` selects a line: start in the upper 20 bits,
+/// slope magnitude in the low 12. Nonzero inputs use indices 64..=255.
 #[cfg(feature = "signal-i32")]
 static INV_SQRT: [u32; 256] = {
     let mut table = [0; 256];

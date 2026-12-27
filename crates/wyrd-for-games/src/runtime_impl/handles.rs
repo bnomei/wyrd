@@ -1,9 +1,8 @@
-//! Runtime-owned public handles around compact internal indices.
+//! Handles identify endpoints in one [`crate::Runtime`] instance.
 //!
-//! Each handle carries an owner token from bind. Cross-runtime use returns
-//! [`HandleError::ForeignRuntime`](super::error::HandleError::ForeignRuntime)
-//! at the outbox and port-writer boundary instead of reading another instance's
-//! dense storage.
+//! In-place restore preserves ownership. Even runtimes sharing a compiled
+//! weave have different owners, so checked access with another instance's
+//! handle returns [`crate::HandleError::ForeignRuntime`].
 
 macro_rules! runtime_handle {
     ($name:ident, $doc:literal) => {
@@ -19,7 +18,8 @@ macro_rules! runtime_handle {
                 Self { owner, index }
             }
 
-            /// Return the compact per-runtime index.
+            /// Return the local index without its owner. Equal indices from
+            /// different runtimes do not imply equal handles.
             pub const fn get(self) -> u16 {
                 self.index
             }

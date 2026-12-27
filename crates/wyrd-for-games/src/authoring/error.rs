@@ -12,30 +12,31 @@ use std::vec::Vec;
 
 use crate::foundation::{NumericPath, PortDir, SignalDomain};
 
-/// A graph definition is structurally invalid and cannot become a [`crate::Weave`].
+/// A weave or pattern failed structural validation, or a valid weave exceeded
+/// the host's hard resource limits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValidationError {
-    /// `validate_def` rejects an empty weave id.
+    /// The weave id is empty.
     InvalidWeaveId {
         /// Author weave id from the definition.
         weave_id: String,
         /// Which naming rule the id violated.
         reason: &'static str,
     },
-    /// `validate_def` or `Pattern::try_from` rejects a knot id that breaks naming rules.
+    /// The knot id is empty or contains `/` inside a pattern.
     InvalidKnotId {
         /// Author knot id from the definition.
         knot_id: String,
         /// Which naming rule the id violated.
         reason: &'static str,
     },
-    /// `validate_def` finds no knots in the weave definition.
+    /// A weave must contain at least one knot.
     EmptyWeave {
         /// Author weave id of the empty definition.
         weave_id: String,
     },
-    /// `validate_def` finds two knots with the same id.
+    /// Knot ids must be unique after pattern expansion.
     DuplicateKnotId {
         /// Knot id that appears more than once.
         knot_id: String,
@@ -74,7 +75,7 @@ pub enum ValidationError {
     },
     /// The directed thread graph contains a cycle.
     Cycle {
-        /// One knot on the cycle, when topological sort can identify it.
+        /// A knot blocked by the cycle. It may be downstream of the cycle itself.
         at_knot: Option<String>,
     },
     /// A required input port has no thread and is not satisfied by a pattern export.
@@ -84,7 +85,7 @@ pub enum ValidationError {
         /// Required input port left unwired.
         port: String,
     },
-    /// `validate` or `validate_report` exceeds a hard resource budget.
+    /// A hard limit was exceeded during a budget check or compilation.
     BudgetExceeded {
         /// Budget dimension that was exceeded (knots, threads, fan-out, etc.).
         metric: &'static str,
@@ -142,14 +143,14 @@ pub enum ValidationError {
         /// Maximum storable in the dense weave representation.
         limit: usize,
     },
-    /// `Pattern::try_from` rejects the pattern catalog id.
+    /// The pattern id is empty or contains `/`.
     InvalidPatternId {
         /// Pattern catalog id from the definition.
         pattern_id: String,
         /// Which naming rule the id violated.
         reason: &'static str,
     },
-    /// `Pattern::try_from` finds two exports with the same name.
+    /// Two exports in the same direction share a name.
     DuplicateExport {
         /// Export name declared more than once.
         export: String,
@@ -326,7 +327,7 @@ pub enum BuildError {
         /// Direction declared by the knot catalog for this port.
         actual: PortDir,
     },
-    /// `PatternInstance::input` or `output` names an export not defined by the pattern.
+    /// The pattern has no export with this name in the requested direction.
     UnknownExport {
         /// Pattern instance prefix from `include`.
         instance_id: String,
@@ -366,7 +367,7 @@ pub enum BuildError {
         /// Maximum storable in the authoring representation.
         limit: usize,
     },
-    /// A fallible authoring step failed graph validation (via [`From<ValidationError>`]).
+    /// Structural validation failed when constructing a weave or pattern.
     Validation(ValidationError),
 }
 

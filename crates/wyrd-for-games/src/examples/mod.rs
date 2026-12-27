@@ -1,19 +1,17 @@
 //! Learn Wyrd through small, ordered, executable examples.
 //!
-//! The lessons form a non-interactive, Rustlings-style path: start at
-//! [`tier_a::a01_hello_invert`] and follow the “Next” link at the end of each
-//! page. Every example is a doctest built from Wyrd's public API, so the code
-//! shown here is also the code checked by CI.
+//! Start at [`tier_a::a01_hello_invert`] and follow the “Next” links. Each
+//! lesson includes a doctest built from Wyrd's public API.
 //!
 //! | Tier | What you learn |
 //! | --- | --- |
 //! | [`tier_a`] | Weaves, binding, frames, host ticks, and validation |
 //! | [`tier_b`] | Reusable patterns and common stateful building blocks |
-//! | [`tier_c`] | Puzzle-oriented compositions and typed generation |
-//! | [`tier_d`] | A chamber-sized graph with host-owned world effects |
-//! | `tier_e` | Named decisions, rule tables and persistent machinery (feature `declarations`) |
+//! | [`tier_c`] | Puzzle logic, numeric signals, commands, and typed wires |
+//! | [`tier_d`] | A chamber graph, host-owned effects, checkpoints, and presets |
+//! | `tier_e` | Named declarations, rule tables, and persistent graphs (feature `declarations`) |
 //!
-//! Wyrd decides signals and emits requests. Your game remains responsible for
+//! Wyrd produces signals and command requests. Your game remains responsible for
 //! movement, collision, animation, scene changes, and persistence.
 
 pub mod tier_a;

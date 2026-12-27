@@ -1,5 +1,3 @@
-//! Catalog: Clamp.
-
 mod common;
 
 use common::signal_out_value;

@@ -1,6 +1,6 @@
 //! # C06: Remap a range
 //!
-//! Convert a normalized count into a gameplay-scale count.
+//! Map the input counts 0 and 1 to output counts 0 and 10.
 //!
 //! ```
 //! use wyrd::{
@@ -32,6 +32,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Map preserves the declared signal domain and validates both ranges.
+//! `Map` changes the scale, not the signal domain. Both ports carry `Count`.
+//! [A05](crate::examples::tier_a::a05_invalid_map_validation) shows what
+//! happens when the input range is reversed.
 //!
 //! Next: [`c07_digitize_steps`](super::c07_digitize_steps).

@@ -1,14 +1,8 @@
-//! Wyrd-owned integration of a typed [`wyrd::Recipe`] with Moirai.
+//! Drive a typed [`wyrd::Recipe`] from Moirai's update schedule.
 //!
-//! This crate deliberately has a separate workspace root and sibling path
-//! dependencies. It is a non-publishable integration seam: `wyrd-for-games`
-//! remains engine-neutral and never depends on Moirai.
-//!
-//! Frame order: Sample → Loom → Apply. The host tick advances only after a
-//! successful Apply callback; Sample and Loom failures leave it unchanged.
-//! [`HostError`] strings propagate through Moirai faults without panicking.
-//! [`MoiraiDriver::restore`] assigns tick only after Wyrd validates the full
-//! runtime snapshot.
+//! The three [`systems`] sample world state, settle the graph and apply its
+//! outbox. Only a successful apply advances the driver's tick. A callback
+//! error faults the Moirai app without undoing writes the host already made.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,19 +18,13 @@ use moirai::world::World;
 use wyrd::runtime::{Outbox, PortWriter, Recipe, RecipeError, Runtime, RuntimeState};
 use wyrd::HostTime;
 
-/// Host-facing failure from a sample or apply callback.
-///
-/// The adapter preserves this string verbatim inside the contextual Moirai
-/// system error, so a host can report a game-specific failure without a panic.
+/// Callback error text included in the Moirai fault alongside the failing phase.
 pub type HostError = alloc::string::String;
 
-/// Wyrd host hooks implemented by an integration consumer.
-///
-/// Implementations keep engine types at this outer boundary. Typed recipe
-/// ports are passed by reference, so the host resolves dense ids once at bind
-/// time and never needs string lookups on a frame path.
+/// Translate between Moirai world state and the recipe's resolved ports.
 pub trait MoiraiHost<R: Recipe> {
-    /// Sample host-owned world state into this frame's Wyrd ports.
+    /// Write senses after the driver begins the frame. An error leaves
+    /// earlier writes in place and the graph unsettled.
     fn sample(
         &mut self,
         world: &mut World,
@@ -45,10 +33,8 @@ pub trait MoiraiHost<R: Recipe> {
         tick: u64,
     ) -> Result<(), HostError>;
 
-    /// Apply Wyrd's settled outbox into host-owned world state.
-    ///
-    /// Returning an error leaves the driver's tick unchanged, making a
-    /// retry explicit to the host instead of silently advancing time.
+    /// Apply the settled outbox to the world. On error the tick stays the
+    /// same, but the graph has already advanced and host effects may remain.
     fn apply(
         &mut self,
         world: &mut World,
@@ -58,10 +44,8 @@ pub trait MoiraiHost<R: Recipe> {
     ) -> Result<(), HostError>;
 }
 
-/// Snapshot of all adapter-owned continuation state.
-///
-/// `RuntimeState` contains Wyrd's mutable graph state and compatibility
-/// fingerprint; `tick` is the host-frame counter used by Sample and Apply.
+/// Wyrd continuation state and the driver's tick. The host must save its
+/// own state and the Moirai world separately.
 #[derive(Clone, Debug)]
 pub struct MoiraiDriverState {
     runtime: RuntimeState,
@@ -69,7 +53,7 @@ pub struct MoiraiDriverState {
 }
 
 impl MoiraiDriverState {
-    /// Wyrd runtime snapshot portion.
+    /// Graph state and compatibility fingerprint, without outbox effects.
     pub fn runtime(&self) -> &RuntimeState {
         &self.runtime
     }
@@ -103,7 +87,8 @@ impl<R: Recipe, H: MoiraiHost<R>> MoiraiDriver<R, H> {
         })
     }
 
-    /// Create a driver from already-bound Wyrd parts.
+    /// Start at tick zero with an existing runtime. The caller must supply
+    /// ports resolved against this runtime; the driver does not rebind them.
     pub fn from_parts(runtime: Runtime, ports: R::Ports, host: H) -> Self {
         Self {
             runtime,
@@ -114,7 +99,7 @@ impl<R: Recipe, H: MoiraiHost<R>> MoiraiDriver<R, H> {
         }
     }
 
-    /// Current host tick. It advances only after a successful Apply callback.
+    /// Tick shared by sample and apply. It wraps after [`u64::MAX`].
     pub const fn tick(&self) -> u64 {
         self.tick
     }
@@ -139,7 +124,9 @@ impl<R: Recipe, H: MoiraiHost<R>> MoiraiDriver<R, H> {
         &mut self.host
     }
 
-    /// Snapshot both Wyrd continuation state and the adapter host tick.
+    /// Capture after a successful apply so the tick identifies the next frame.
+    /// Restore rejects snapshots taken before the first settle or between
+    /// starting a frame and settling it.
     pub fn snapshot(&self) -> MoiraiDriverState {
         MoiraiDriverState {
             runtime: self.runtime.snapshot(),
@@ -147,11 +134,10 @@ impl<R: Recipe, H: MoiraiHost<R>> MoiraiDriver<R, H> {
         }
     }
 
-    /// Restore runtime and tick atomically.
+    /// Restore the graph and driver tick without replaying outbox effects.
     ///
-    /// Wyrd validates the entire `RuntimeState` before assignment. The tick is
-    /// assigned only after that call succeeds, so any rejected snapshot leaves
-    /// this driver unchanged as a whole.
+    /// If [`Runtime::restore`] rejects the snapshot, the driver stays unchanged.
+    /// The host and world are outside this snapshot.
     pub fn restore(&mut self, state: &MoiraiDriverState) -> Result<(), wyrd::RestoreError> {
         self.runtime.restore(&state.runtime)?;
         self.tick = state.tick;
@@ -171,17 +157,16 @@ impl<R: Recipe, H: MoiraiHost<R>> MoiraiDriver<R, H> {
     fn apply(&mut self, world: &mut World) -> Result<(), HostError> {
         self.host
             .apply(world, &self.ports, self.runtime.outbox(), self.tick)?;
-        // Tick advances only after a successful host apply; sample/loom failures leave it unchanged.
         self.tick = self.tick.wrapping_add(1);
         Ok(())
     }
 }
 
-/// Return deterministically ordered Sample, Loom, and Apply systems.
+/// Schedule sample, loom and apply in that order during Moirai's update stage.
 ///
-/// All systems use Moirai's checked [`World::resource_scope`] API. Their
-/// declared resource requirement turns a missing driver into a schedule-build
-/// failure instead of an optional runtime no-op.
+/// Insert [`MoiraiDriver`] before building the schedule or the build fails.
+/// Each system borrows the driver through [`World::resource_scope`], so host
+/// callbacks can use the rest of the world while the driver is in use.
 pub fn systems<R, H>() -> [System; 3]
 where
     R: Recipe + 'static,

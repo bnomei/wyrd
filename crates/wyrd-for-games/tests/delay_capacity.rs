@@ -6,6 +6,8 @@ use wyrd::{KnotKind, ONE};
 #[test]
 fn aggregate_delay_buffer_overflow_is_rejected_before_offset_truncation() {
     let mut builder = Weave::builder("large-delays").unwrap();
+    // Each path fits the budget, but the third ring would start at offset
+    // 80,000, beyond the range of a u16.
     for i in 0..3 {
         let source = builder
             .knot(

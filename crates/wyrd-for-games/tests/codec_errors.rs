@@ -1,4 +1,5 @@
-//! Public codec diagnostics stay actionable across supported wire formats.
+//! JSON and RON parse errors retain line and column information. A well-formed
+//! document describing an empty weave must produce a validation error instead.
 
 #[cfg(any(feature = "serde-json", feature = "serde-ron"))]
 use std::error::Error as _;

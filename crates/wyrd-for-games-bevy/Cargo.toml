@@ -20,13 +20,13 @@ name = "wyrd_bevy"
 
 [features]
 default = []
-# Enable for loom error logs via bevy::log
+# Forward Bevy logging for hosts that use it.
 bevy_log = ["bevy/bevy_log"]
 
 [dependencies]
-# Match engine-neutral hosts: pin Bevy, no default renderer stack.
+# Headless hosts do not need Bevy's default renderer stack.
 bevy = { version = "0.20.1", default-features = false }
-# Bevy path is float-native — dual-check i32 on the engine CI, not here.
+# The adapter uses f32. The core crate tests Q16 separately.
 wyrd = { package = "wyrd-for-games", path = "../wyrd-for-games", version = "0.10.0", default-features = false, features = ["std", "signal-f32"] }
 
 [dev-dependencies]

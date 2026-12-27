@@ -1,7 +1,6 @@
-//! And-door demo: two plates → And → SignalOut; **host** applies to a Door component.
-//!
-//! The door is **not** a Wyrd Knot — only a host effect. Bevy Messages confirm
-//! apply (VFX/UI), they are never Weave Threads.
+//! Two pressure plates drive a door through a typed Bevy recipe. The graph
+//! reports a level every frame. The host sends a confirmation only when the
+//! `Door` component changes.
 //!
 //! ```bash
 //! cargo run -p wyrd-for-games-bevy --example and_door

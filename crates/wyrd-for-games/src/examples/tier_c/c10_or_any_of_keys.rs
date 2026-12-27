@@ -1,6 +1,6 @@
 //! # C10: Accept any key
 //!
-//! Open a condition when either of two independent key senses is active.
+//! Set `open` when either key is active, including when both are active.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE, ZERO};
@@ -26,7 +26,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Keep input identities separate at the host boundary even when the graph
-//! later combines them.
+//! The host reports both keys separately. Switching from `or2` to `and2`
+//! would require both keys without changing the host's inputs.
 //!
 //! Next: [`c11_typed_composer`](super::c11_typed_composer).

@@ -1,4 +1,4 @@
-//! Runtime-facing errors: bind failures, bad dense handles, and scenarios.
+//! Failures during binding, checkpoint restore, host access and recipe execution.
 
 use core::fmt;
 
@@ -39,13 +39,15 @@ pub enum RestoreError {
         /// Opaque wire phase value.
         found: u8,
     },
-    /// A stored signal does not satisfy its declared runtime domain.
+    /// A held sense violates its domain or a stored `f32` is non-finite.
     InvalidSignal {
         /// Checkpoint field that contained the invalid value.
         field: &'static str,
-        /// Dense knot slot whose semantic contract rejected it.
+        /// Index within `field`: a flat offset for `port_vals` or `delay_buf`,
+        /// otherwise an authored knot index.
         knot: usize,
-        /// Declared signal domain.
+        /// Declared domain for senses and random samples. The finiteness
+        /// checks on other fields report `Level` regardless of port domain.
         domain: SignalDomain,
     },
     /// A timer value is outside the duration authored for its knot.
@@ -77,7 +79,8 @@ pub enum RestoreError {
         /// Length carried by the rejected snapshot.
         found: usize,
     },
-    /// An owner-free outbox id cannot be rebuilt for this runtime.
+    /// An outbox index cannot be resolved. The current checkpoint format
+    /// does not store outbox entries.
     InvalidHandleIndex {
         /// Outbox field containing the invalid dense index.
         field: &'static str,
@@ -210,18 +213,18 @@ impl fmt::Display for PresetError {
 #[cfg(feature = "std")]
 impl std::error::Error for PresetError {}
 
-/// Failure while turning an authored [`crate::authoring::Weave`] into a runtime.
+/// Failure to compile a validated [`crate::Weave`] or instantiate a runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BindError {
-    /// The consumed weave failed graph validation.
+    /// The weave failed the host's hard budget check.
     InvalidWeave {
         /// Author weave id passed to bind.
         weave_id: String,
-        /// Structural validation failure from [`ValidationError`].
+        /// Details of the exceeded limit.
         source: ValidationError,
     },
-    /// A validated weave exceeded a dense runtime representation.
+    /// A runtime index, buffer or owner token exceeded its representation.
     CapacityExceeded {
         /// Author weave id passed to bind.
         weave_id: String,
@@ -285,11 +288,11 @@ impl std::error::Error for BindError {
     }
 }
 
-/// Failure caused by using a dense handle with the wrong runtime or port.
+/// A runtime rejected a handle, port address or sense value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HandleError {
-    /// Dense handle belongs to a different [`Runtime`](crate::runtime_impl::bind::Runtime).
+    /// The handle belongs to a different [`crate::Runtime`].
     ForeignRuntime {
         /// Human-readable handle kind (`"sense"`, `"host path"`, …).
         handle: &'static str,
@@ -408,13 +411,13 @@ pub enum RecipeResolveError {
         /// Author knot id, host path, command name, or `knot.port` reference.
         name: String,
     },
-    /// A named endpoint exists but does not satisfy the requested contract.
+    /// An endpoint or group of endpoints does not meet the binding's requirements.
     Invalid {
         /// Required endpoint category.
         endpoint: RecipeEndpoint,
         /// Author knot id, host path, command name, or `knot.port` reference.
         name: String,
-        /// Stable explanation of the incompatible endpoint.
+        /// Which endpoint requirement failed.
         reason: &'static str,
     },
 }
@@ -497,9 +500,9 @@ impl std::error::Error for RecipeError {
 pub enum ScenarioError {
     /// Binding the recipe for the scenario failed.
     Recipe(RecipeError),
-    /// A typed frame write or endpoint lookup used an invalid runtime handle.
+    /// A frame write or endpoint lookup failed a handle or value check.
     Handle(HandleError),
-    /// An expectation ran before the scenario had produced a sample for the path.
+    /// The current outbox contains no sample for the selected path.
     MissingSignal {
         /// Host path selected through the recipe's typed ports.
         path: String,
@@ -526,7 +529,7 @@ pub enum ScenarioError {
         /// Scenario frame that produced the sample.
         tick: u64,
     },
-    /// A command was emitted a different number of times than expected.
+    /// The number of retained commands differs from the expectation.
     UnexpectedEmits {
         /// Command selected through the recipe's typed ports.
         command: String,

@@ -1,6 +1,6 @@
 //! # C08: Initialize once
 //!
-//! Convert the runtime's first-frame pulse into persistent initialized state.
+//! Set `booted` on a fresh runtime's first frame without a host input.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, FlagPriority, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE};

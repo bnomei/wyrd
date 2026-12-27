@@ -1,6 +1,6 @@
 //! # C04: Button cooldown
 //!
-//! Emit a one-frame shot on a press while exposing a longer cooling cue.
+//! Drive two signals from one press: `shot` for one frame and `cooling` for two.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, TimerMode, ONE, ZERO};
@@ -35,7 +35,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Wyrd graphs are DAGs. The host can suppress new input while `cooling`
-//! rather than wiring a timer back into itself.
+//! `cooling` reports the timer state; it does not block `shot`. The held
+//! button produces no second shot because there is no new rising edge.
+//! The host can use `cooling` to decide whether to accept another press.
 //!
 //! Next: [`c05_axis_digital`](super::c05_axis_digital).

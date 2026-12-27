@@ -1,4 +1,5 @@
-//! Bind / load-path cost (validate + topo + buffers) — not per-frame.
+//! Weave setup costs before the first frame. The `precloned` cases exclude
+//! input cloning; the `instantiate` cases reuse a compiled plan.
 
 #[path = "common.rs"]
 mod common;
@@ -11,7 +12,7 @@ use divan::counter::ItemsCount;
 use divan::{black_box, Bencher};
 use wyrd::{BindOpts, CompileOpts, CompiledWeave, Runtime};
 
-/// Tooling setup: infer once for a chain of polymorphic delays.
+/// Resolve the entire port-domain table from one Count input and `n` polymorphic delays.
 #[divan::bench(args = [16, 64, 128])]
 fn resolved_delay_domains(bencher: Bencher, n: usize) {
     let weave = wyrd::Weave::compose("trace", |c| {
@@ -25,7 +26,6 @@ fn resolved_delay_domains(bencher: Bencher, n: usize) {
     bencher.bench_local(|| black_box(weave.resolved_port_domains()));
 }
 
-/// Fresh independent state; compilation is outside the timed region.
 #[divan::bench]
 fn instantiate_small(bencher: Bencher) {
     let plan = CompiledWeave::compile(small_authored_weave(), CompileOpts::default()).unwrap();
@@ -34,7 +34,7 @@ fn instantiate_small(bencher: Bencher) {
     });
 }
 
-/// Same deep-chain policy and graph as bind_not_chain_precloned.
+/// Match the graph and budget of `bind_not_chain_precloned`.
 #[divan::bench(args = [16, 64, 128])]
 fn instantiate_not_chain(bencher: Bencher, n: usize) {
     let plan = CompiledWeave::compile(
@@ -59,7 +59,6 @@ fn instantiate_preincluded_monostable(bencher: Bencher) {
     });
 }
 
-/// Clone a small authored weave without validation or binding.
 #[divan::bench]
 fn clone_small_weave(bencher: Bencher) {
     let weave = small_authored_weave();
@@ -68,7 +67,6 @@ fn clone_small_weave(bencher: Bencher) {
     });
 }
 
-/// Bind a pre-cloned small weave; input cloning is outside the timed region.
 #[divan::bench]
 fn bind_small_precloned(bencher: Bencher) {
     let weave = small_authored_weave();
@@ -81,7 +79,6 @@ fn bind_small_precloned(bencher: Bencher) {
         });
 }
 
-/// Clone and bind a small weave as one asset-load operation.
 #[divan::bench]
 fn clone_and_bind_small_weave(bencher: Bencher) {
     let weave = small_authored_weave();
@@ -91,7 +88,6 @@ fn clone_and_bind_small_weave(bencher: Bencher) {
     });
 }
 
-/// Bind a pre-cloned deep Not chain (validate depth + topo).
 #[divan::bench(args = [16, 64, 128])]
 fn bind_not_chain_precloned(bencher: Bencher, n: usize) {
     let weave = chain_not_weave(n);
@@ -104,7 +100,7 @@ fn bind_not_chain_precloned(bencher: Bencher, n: usize) {
         });
 }
 
-/// Expand monostable pattern only (no Runtime).
+/// Time pattern construction, inclusion, wiring and the parent build, but not binding.
 #[divan::bench]
 fn expand_pattern_monostable(bencher: Bencher) {
     bencher.counter(ItemsCount::new(1u64)).bench_local(|| {
@@ -112,7 +108,6 @@ fn expand_pattern_monostable(bencher: Bencher) {
     });
 }
 
-/// Bind a pre-cloned weave that already included monostable.
 #[divan::bench]
 fn bind_preincluded_monostable_precloned(bencher: Bencher) {
     let weave = weave_with_monostable_include();
@@ -125,7 +120,6 @@ fn bind_preincluded_monostable_precloned(bencher: Bencher) {
         });
 }
 
-/// Full include+build+bind each sample (authoring reload cost).
 #[divan::bench]
 fn include_build_bind_monostable(bencher: Bencher) {
     bencher.counter(ItemsCount::new(1u64)).bench_local(|| {

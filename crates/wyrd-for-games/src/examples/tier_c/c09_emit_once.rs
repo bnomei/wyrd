@@ -27,7 +27,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Feed `EmitCommand` events, not persistent levels, unless repeated commands
-//! are intentional.
+//! `rising_from_zero` turns the initial `ONE` into a one-frame pulse.
+//! `EmitCommand` itself fires on a rising edge, so even a direct connection
+//! from `allowed` would not repeat the command while the input stays high.
 //!
 //! Next: [`c10_or_any_of_keys`](super::c10_or_any_of_keys).

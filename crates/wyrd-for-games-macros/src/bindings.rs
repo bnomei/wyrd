@@ -1,9 +1,7 @@
-//! Generate the boundary between typed graph wires and host values.
+//! Generate typed pattern wires and host bindings for named weaves.
 //!
-//! A pattern borrows its caller's composer. A named weave resolves typed
-//! input blocks once per runtime. Stateless `eval` reads output slots as soon
-//! as the graph settles. Persistent `signals` reads through knot handles so
-//! restored ports remain visible even when the outbox is empty.
+//! `eval` reads value slots immediately after settling. Persistent `signals`
+//! reads ports through knot handles so it also sees restored values.
 
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
@@ -72,8 +70,8 @@ impl Graph {
         let body = &self.statements;
         let senses = self.senses.iter().map(Field::host_field);
         let signals = self.outputs.iter().map(Field::host_field);
-        // Group only neighbors: a rejected level must leave later fields untouched.
-        // Senses are the graph's first knots, so a field's position is its knot.
+        // Senses are the first knots in declaration order. Group only adjacent
+        // fields so an invalid level leaves every later sense untouched.
         let mut names = Vec::new();
         let mut blocks = TokenStream::new();
         let mut resolve = TokenStream::new();
@@ -132,10 +130,10 @@ impl Graph {
         };
         let lifecycle = if self.persistent {
             quote! {
-                /// Start a frame, clear the previous outbox and write all senses.
+                /// Start a frame and sample senses in declaration order.
                 ///
-                /// A rejected write returns a `HandleError` without rolling back
-                /// earlier writes. Resample the full frame successfully before `loom`.
+                /// Even on error, the outbox is cleared and earlier writes remain.
+                /// Retry with a complete, corrected sample before calling `loom`.
                 pub fn sample(&mut self, time: __wyrd::HostTime, senses: &Senses)
                     -> ::core::result::Result<(), __wyrd::HandleError>
                 {
@@ -145,9 +143,8 @@ impl Graph {
                     #writes
                     Ok(())
                 }
-                /// Read the last settled outputs without advancing state or draining the outbox.
-                /// Sampling alone leaves these values unchanged. Restoring a checkpoint
-                /// makes its outputs readable immediately, even with an empty outbox.
+                /// Read the current output ports without settling or draining the outbox.
+                /// Sampling alone leaves them unchanged; restore updates them immediately.
                 pub fn signals(&self) -> ::core::result::Result<Signals, __wyrd::HandleError> {
                     Ok(Signals { #(#reads,)* })
                 }
@@ -162,10 +159,9 @@ impl Graph {
             quote! {
                 /// Evaluate one independent candidate, even at the same tick as the last.
                 ///
-                /// Each call starts a frame, writes senses in declaration order and
-                /// settles once. A rejected value (such as a non-finite f32 level)
-                /// leaves earlier writes in place and the outbox empty. The graph
-                /// does not settle. Retry with a complete, corrected sample.
+                /// Each call starts a frame. A successful sample settles once.
+                /// A non-finite `f32` level stops sampling without settling:
+                /// earlier senses keep their new values and the outbox stays empty.
                 pub fn eval(&mut self, time: __wyrd::HostTime, senses: &Senses)
                     -> ::core::result::Result<Signals, __wyrd::HandleError>
                 {
@@ -186,8 +182,7 @@ impl Graph {
             /// Typed values of the declared signal paths.
             #[derive(Clone, Copy, Debug, PartialEq)]
             pub struct Signals { #(#signals,)* }
-            /// Reuse this binding across samples. Its resolved inputs and outputs
-            /// belong to this runtime, even after an in-place restore.
+            /// A reusable runtime with its input blocks and outputs resolved at bind.
             pub struct Bound {
                 runtime: __wyrd::Runtime,
                 #blocks

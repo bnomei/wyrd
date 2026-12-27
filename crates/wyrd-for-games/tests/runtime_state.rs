@@ -327,7 +327,8 @@ fn loom_restores_constants_and_unwired_inputs_after_outside_writes() {
             open = KnotKind::signal_out("open", SignalDomain::Bool);
         }
         threads {
-            // Only slot 2 is wired. Both earlier slots must keep their own zero.
+            // Only the latch's toggle input is wired. Each loom must clear
+            // the unwired set and reset slots, even after a direct port write.
             power.out -> lit.in; power.out -> latch.toggle; latch.out -> open.in;
         }
     }
@@ -350,7 +351,7 @@ fn loom_restores_constants_and_unwired_inputs_after_outside_writes() {
     let written = runtime.snapshot();
     assert_eq!(settle(&mut runtime, 1), [ONE, ONE]);
 
-    // The checkpoint carries the written ports into a runtime that had settled.
+    // Restore must expose the written reset value until the next loom.
     runtime.restore(&written).unwrap();
     assert_eq!(runtime.get_port_checked(latch, reset), Ok(ONE));
     assert_eq!(settle(&mut runtime, 2), [ONE, ONE]);
@@ -716,7 +717,7 @@ fn checkpoint_ron_diagnostics_identify_the_failed_operation() {
     );
 }
 
-/// A one-tick delay that drives each kind of gate, directly and through a Select.
+/// The nested And receives the delayed value through a Select rather than directly.
 fn delayed_gates() -> Runtime {
     let weave = Weave::compose("delayed-gates", |c| {
         let input = c.bool_input("input")?;
@@ -759,8 +760,8 @@ fn gates_follow_a_delayed_bit() {
     }
 }
 
-/// A checkpoint can carry any finite word in a delay ring. Gates still treat
-/// it as true, while the delay port shows it unchanged.
+/// Inject a noncanonical Bool through the checkpoint. Gates must treat 0.5
+/// as true without rewriting the delay's output to `ONE`.
 #[cfg(feature = "serde-json")]
 #[test]
 fn gates_read_a_restored_fraction_as_true() {

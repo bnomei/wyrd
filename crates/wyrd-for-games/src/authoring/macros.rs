@@ -1,8 +1,7 @@
 //! Entry points for [`pattern!`](crate::pattern) and [`weave!`](crate::weave).
 //!
-//! A leading `mod` selects the optional declarations compiler. Expression
-//! forms expand here by repetition, so a longer thread list does not consume
-//! the caller's macro recursion budget.
+//! Named modules require `declarations`. The expression forms build a
+//! pattern or weave directly, without the procedural macro dependency.
 
 /// Declares a reusable graph fragment.
 ///
@@ -23,9 +22,9 @@
 /// [`weave!`](crate::weave) can connect through `in(name)` and `out(name)`.
 /// Knot aliases control the authored ids used by exports and threads.
 ///
-/// Rust evaluates each expression once in source order. The result is a
-/// `Result<Pattern, BuildError>` after [`Pattern::try_from`](crate::Pattern)
-/// checks the graph and its exports.
+/// The macro evaluates expressions once in source order and returns a
+/// `Result<Pattern, BuildError>`. Required inputs may remain unwired only
+/// if the pattern exports them to the parent.
 ///
 /// ```
 /// use wyrd::{pattern, KnotKind, Pattern};
@@ -109,7 +108,6 @@ macro_rules! pattern {
     };
 }
 
-/// Implementation detail for [`pattern!`](crate::pattern).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pattern_expand {
@@ -186,10 +184,9 @@ macro_rules! __pattern_expand {
 /// With `declarations`, `weave! { pub mod director { ... } }` generates
 /// `director::bind()` and typed `Senses` and `Signals`. Declare `id`, optional
 /// `mode: persistent;`, `senses`, optional `patterns`, `knots` and `threads`.
-/// Write knots in dependency order. Expressions build wires, so both arms of
-/// `if` settle and every row of [`last`](crate::Composer::last) participates.
-/// Read `.matched` separately from `.out` to distinguish a zero-valued match
-/// from a zero fallback.
+/// Declare wires before referencing them. Both arms of `if` and every row
+/// of [`last`](crate::Composer::last) are graph inputs, not Rust control flow.
+/// Read `.matched` to distinguish a match from an equal-valued fallback.
 ///
 /// Use `director::weave()` to inspect the graph before binding. Reuse the
 /// result of `director::bind()` or `director::bind_with(opts)` across calls to
@@ -204,9 +201,9 @@ macro_rules! __pattern_expand {
 /// `knots`, optional `patterns`, then `threads`. Knot ports use identifier
 /// syntax (`source.out`), while pattern exports use `out(expr)` and `in(expr)`.
 ///
-/// Rust evaluates each expression once in source order. The result is a
-/// `Result<Weave, BuildError>` after [`WeaveBuilder`](crate::WeaveBuilder)
-/// checks the endpoints and graph structure.
+/// The macro evaluates expressions once in source order until the first
+/// error. It returns a `Result<Weave, BuildError>` after validating the
+/// expanded graph, or an earlier construction error.
 ///
 /// ```
 /// use wyrd::{weave, BuildError, KnotKind, SignalDomain, Weave};
@@ -309,7 +306,6 @@ macro_rules! weave {
     };
 }
 
-/// Implementation detail for [`weave!`](crate::weave).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __weave_expand {
@@ -350,7 +346,6 @@ macro_rules! __weave_expand {
     }};
 }
 
-/// Implementation detail for [`weave!`](crate::weave).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __weave_author_id {
@@ -362,11 +357,9 @@ macro_rules! __weave_author_id {
     };
 }
 
-/// Implementation detail for [`weave!`](crate::weave).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __weave_threads {
-    // Plain threads become data for one call, so each adds no control flow to compile.
     ($builder:ident;
         $( $from:ident . $from_port:ident -> $to:ident . $to_port:ident; )*
     ) => {
@@ -393,11 +386,8 @@ macro_rules! __weave_threads {
     };
 }
 
-/// Implementation detail for [`weave!`](crate::weave).
-///
-/// Brackets hold a pattern endpoint's export and are empty for a knot port. The port word
-/// comes last and arrives as a raw token, so rustc reports a misspelled `in` or `out` at
-/// that word instead of at the whole room.
+/// Empty brackets mark knot ports. An export expression in brackets requires
+/// a literal `out` on the source or `in` on the destination.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __weave_thread {
@@ -424,8 +414,7 @@ macro_rules! __weave_thread {
     };
 }
 
-/// Implementation detail for [`weave!`](crate::weave): `?` without the error conversion,
-/// which costs more compile time per knot and thread than the match.
+/// Propagate `BuildError` from the expansion's closure without converting it.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __weave_try {

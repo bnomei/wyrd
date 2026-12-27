@@ -1,6 +1,7 @@
 //! # A05: Read a validation error
 //!
-//! Invalid parameters fail while the graph is built, before a runtime exists.
+//! `weave!` rejects this `Map` before binding because `in_min` exceeds `in_max`.
+//! The output range, by contrast, may run backwards.
 //!
 //! ```
 //! use wyrd::{weave, BuildError, KnotKind, SignalDomain, ValidationError, ONE, ZERO, from_count};
@@ -27,7 +28,8 @@
 //! ));
 //! ```
 //!
-//! Treat validation diagnostics as authoring feedback. Hosts should only bind
-//! graphs that have already passed this boundary.
+//! Match `BuildError::Validation` to inspect the underlying `ValidationError`.
+//! Here `InvalidParameter` identifies a bad range in the graph before the
+//! host supplies any samples.
 //!
 //! Next: [`b01_monostable_pattern`](crate::examples::tier_b::b01_monostable_pattern).

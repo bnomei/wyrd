@@ -1,6 +1,6 @@
 //! # B05: Delay a value
 //!
-//! Delay a signal by two settled frames.
+//! Use `Delay` to read the `Level` sample from two settled frames ago.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE, ZERO};
@@ -26,7 +26,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Delay is explicit state. It is useful for timing and also breaks what would
-//! otherwise be an invalid combinational cycle.
+//! The delay starts with two `ZERO` values. Even with the input held at
+//! `ONE`, the first sample reaches `y` only on the third frame.
 //!
 //! Next: [`c01_multi_switch_latch`](crate::examples::tier_c::c01_multi_switch_latch).

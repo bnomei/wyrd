@@ -10,25 +10,29 @@
 //! | [E02: Price a delivery](e02_delivery_table) | A table of overlapping conditions, including a penalty and a waiver |
 //! | [E03: Operate a lock](e03_canal_lock) | A timed response, an edge-triggered command and a checkpoint |
 //!
-//! Each `weave!` module exposes `weave()` for inspection, `bind()` for default
-//! limits and `bind_with(opts)` for explicit [`BindOpts`](crate::BindOpts).
+//! Each named `weave!` module exposes `weave()` for inspection, `bind()` for
+//! default limits and `bind_with(opts)` for explicit [`BindOpts`](crate::BindOpts).
 //! Binding resolves the handles once. `Senses` and `Signals` expose `Bool` as
 //! `bool`, `Count` as `i32` and `Level` as the active [`Signal`](crate::Signal).
 //! Use [`from_level`](crate::from_level) for host levels. Counts still have the
 //! precision of the selected signal path; see [`from_count`](crate::from_count).
 //!
-//! Grouping rows shortens the selection chain. It cannot remove every use of
-//! a shared input. A sense feeding twelve different comparisons still has a
-//! fan-out of twelve, above the default eight. Inspect the graph with
-//! [`validate_report`](crate::validate_report). If that cost is intentional,
+//! Use `eval` for independent decisions, even on the same host tick. With
+//! `mode: persistent;`, each `sample` and `loom` pair advances the graph by
+//! one frame. Read its signals and commands before sampling again.
+//!
+//! Check graph limits with [`validate_report`](crate::validate_report).
+//! A sense wired to twelve distinct comparisons has a fan-out of twelve,
+//! even when the rules share a table. To allow that fan-out for one binding,
 //! start with `BindOpts::default()`, set `opts.budget.max_fan_out = 12` and
-//! call `director::bind_with(opts)`. Other limits and graphs stay unchanged.
+//! pass `opts` to `bind_with`.
 //!
 //! Declare inputs first, then optional pattern instances, then knots in dependency
 //! order. `threads` exposes results to the host. Expressions build wires: `!`,
 //! `&&`, `||`, `all`, `any`, comparisons, `+`, `-`, `*`, `/` and `if ... else`.
-//! Both arms of a selection settle. An integer literal is a count and a decimal
-//! literal is a level. A domain mismatch is a compile error:
+//! Both arms of `if` become graph inputs, so selecting a value does not pause
+//! a timer on the other arm. Integer literals are counts and decimal literals
+//! are levels. Comparing a count with a level fails at compile time:
 //!
 //! ```compile_fail
 //! wyrd::weave! {

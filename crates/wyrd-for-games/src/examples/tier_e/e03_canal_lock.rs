@@ -1,8 +1,9 @@
 //! # E03: Operate a lock
 //!
-//! A canal gate stays open for two ticks after an eligible request. The host
-//! admits one vessel on the rising edge, even though the signal stays high.
-//! `mode: persistent;` gives the host explicit control of each settle.
+//! Keep `open` high for two frames, including the frame that starts the timer.
+//! `EmitCommand` requests admission on the rising edge of `hold.active`.
+//! After restore, `open` is still true on the second frame, but the outbox
+//! contains no new command.
 //!
 //! ```
 //! use wyrd::{weave, HostTime, TimerMode};
@@ -48,13 +49,14 @@
 //! # }
 //! ```
 //!
-//! `sample` begins a frame, clearing the previous outbox. `loom` settles one
-//! pass. Read `signals()` and apply commands in outbox order before sampling
-//! again. Commands follow graph evaluation order, which can differ from the
-//! order of the declarations. Connect explicit catalog ports in `threads`;
-//! the builder checks their domains. A persistent binding has no `eval` method.
+//! A persistent binding has no `eval` method. `sample` begins a frame and
+//! clears the previous outbox. After `loom`, read `signals()` and apply the
+//! commands in outbox order before sampling again. Commands follow graph
+//! evaluation order, which can differ from declaration order.
 //!
-//! A stateless declaration rejects explicit catalog knots:
+//! In persistent mode, connect explicit catalog ports in `threads`; the
+//! builder checks their domains. A stateless declaration rejects explicit
+//! catalog knots:
 //!
 //! ```compile_fail
 //! wyrd::weave! {

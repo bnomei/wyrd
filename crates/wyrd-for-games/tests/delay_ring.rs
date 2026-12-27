@@ -1,5 +1,3 @@
-//! Delay N-tick ring (step 1.2).
-
 mod common;
 
 use common::signal_out_value;

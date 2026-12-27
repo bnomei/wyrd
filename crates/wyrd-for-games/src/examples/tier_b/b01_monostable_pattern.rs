@@ -1,6 +1,8 @@
 //! # B01: A reusable monostable pattern
 //!
-//! Define a validated fragment once, then expand it into a larger weave.
+//! Turn a button press into a two-frame pulse. The pattern exposes `start`
+//! and `active` so the surrounding weave can use the pulse without wiring
+//! the edge detector and timer separately.
 //!
 //! ```
 //! use wyrd::{
@@ -42,7 +44,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Patterns are expanded and validated at load time; they add no per-frame
-//! abstraction cost.
+//! `weave!` expands `pulse` into knots and threads before binding. Here the
+//! press lasts one frame, so the lamp is still on during the release frame.
 //!
 //! Next: [`b02_two_plate_door`](super::b02_two_plate_door).

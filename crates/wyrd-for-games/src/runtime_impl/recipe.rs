@@ -1,4 +1,5 @@
-//! Reusable recipe contracts over validated weaves and bound runtime ports.
+//! A [`Recipe`] pairs graph construction with host endpoint resolution.
+//! A [`RecipeManifest`] describes the endpoints without binding a runtime.
 
 use std::string::String;
 use std::vec::Vec;
@@ -43,7 +44,8 @@ pub trait Recipe: Sized {
         Ok(RecipeInstance { runtime, ports })
     }
 
-    /// Derive this recipe's deterministic endpoint manifest from its weave.
+    /// Build the weave and list its endpoints without checking bind limits
+    /// or running [`Self::resolve_ports`].
     fn manifest() -> Result<RecipeManifest, RecipeError> {
         Ok(RecipeManifest::from_owned_weave(Self::weave()?))
     }
@@ -61,7 +63,8 @@ impl<R: Recipe> RecipeInstance<R> {
         &self.runtime
     }
 
-    /// Mutably borrow the executable runtime for frame setup and loom.
+    /// Advance or restore the runtime in place. Replacing it leaves the
+    /// resolved handles in [`Self::ports`] tied to the old instance.
     pub fn runtime_mut(&mut self) -> &mut Runtime {
         &mut self.runtime
     }
@@ -71,10 +74,6 @@ impl<R: Recipe> RecipeInstance<R> {
         &self.ports
     }
 
-    /// Borrow the typed ports and a writer for this instance's runtime together.
-    ///
-    /// This is crate-visible support for [`crate::Scenario`], which must keep
-    /// frame writes tied to the same recipe instance that resolved the ports.
     pub(crate) fn port_writer_with_ports(&mut self) -> (&R::Ports, PortWriter<'_>) {
         let Self { runtime, ports } = self;
         (ports, runtime.port_writer())
@@ -86,7 +85,8 @@ impl<R: Recipe> RecipeInstance<R> {
     }
 }
 
-/// Deterministic, tooling-facing summary of a validated recipe topology.
+/// Host endpoints in name order, not execution order. Each endpoint knot
+/// has an entry, even when several share a path or command name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -103,8 +103,8 @@ pub struct RecipeManifest {
     pub emit_commands: Vec<EmitCommandManifest>,
 }
 
-// The same match borrows fields from &KnotDef or &mut KnotDef. Materialize
-// only endpoint strings, by cloning from the former or taking from the latter.
+// Both extraction paths must report the same endpoints. Only the owned
+// path can take the names from the weave instead of cloning them.
 macro_rules! collect_endpoints {
     ($manifest:ident, $knots:expr, $string:path) => {
         for KnotDef { id, kind } in $knots {

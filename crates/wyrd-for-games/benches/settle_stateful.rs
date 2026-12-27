@@ -1,4 +1,5 @@
-//! Stateful settle: Delay, Random; P0 delay chain; P1 kit + emit storm.
+//! Stateful benchmarks reuse one runtime across iterations. Throughput counts
+//! looms, not complete input cycles, random draws or emitted commands.
 
 #[path = "common.rs"]
 mod common;
@@ -8,7 +9,6 @@ use divan::counter::ItemsCount;
 use divan::{black_box, Bencher};
 use wyrd::{HostTime, ONE, ZERO};
 
-/// Overhead probe: single Delay, vary ring length (fixed 3 knots — often flat).
 #[divan::bench(args = [1, 8, 32])]
 fn settle_delay(bencher: Bencher, ticks: u16) {
     let (_weave, mut rt) = delay_chain(ticks);
@@ -37,7 +37,7 @@ fn settle_delay(bencher: Bencher, ticks: u16) {
     });
 }
 
-/// P0: n × Delay(ticks=4) chain — ring traffic scales with n.
+/// Vary the number of rings while keeping each delay at four ticks.
 #[divan::bench(args = [8, 32])]
 fn settle_delay_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_delays(n, 4);
@@ -66,8 +66,8 @@ fn settle_delay_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Rising gate each tick so Random samples every settle.
-/// **Two looms per sample** (fall then rise), counted as two timed operations.
+/// Both looms are timed. The low gate holds the previous sample; only the
+/// rising edge on the second loom draws a new value.
 #[divan::bench]
 fn settle_random_gated(bencher: Bencher) {
     let (_weave, mut rt) = random_gated();
@@ -87,8 +87,7 @@ fn settle_random_gated(bencher: Bencher) {
     });
 }
 
-/// Counter / Flag / PulseHold / FedCountdown in a complete seven-loom cycle
-/// that returns timers and counter to idle.
+/// The seven-loom cycle returns the flag, timers and counter to idle.
 #[divan::bench]
 fn settle_stateful_kit_cycle(bencher: Bencher) {
     let (_weave, mut rt) = stateful_kit();
@@ -120,8 +119,8 @@ fn settle_stateful_kit_cycle(bencher: Bencher) {
     });
 }
 
-/// Shared gate → n EmitCommands; **forced rising edge every sample** (2 looms: low then high).
-/// ItemsCount = two loom operations (fall then rise).
+/// Time both the low gate that rearms the triggers and the rising edge that
+/// emits all `n` commands together.
 #[divan::bench(args = [8, 32])]
 fn settle_emit_storm(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = emit_storm(n);

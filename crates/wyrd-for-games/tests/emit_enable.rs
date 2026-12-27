@@ -1,4 +1,5 @@
-//! EmitCommand enable port: unconnected = enabled; wired falsey suppresses.
+//! An unwired `enable` allows commands. A low `enable` suppresses the
+//! command but still consumes the trigger's rising edge.
 
 use wyrd::SignalDomain;
 use wyrd::Weave;
@@ -74,7 +75,6 @@ fn enable_low_suppresses_emit() {
 
 #[test]
 fn enable_open_while_trigger_held_does_not_emit() {
-    // Rising edge consumed while disabled; enable alone must not fire.
     let mut b = Weave::builder("e").unwrap();
     let k_btn = b
         .knot("btn", KnotKind::signal_in(SignalDomain::Bool))
@@ -106,8 +106,8 @@ fn enable_open_while_trigger_held_does_not_emit() {
     rt.begin_frame(HostTime { tick: 1 });
     {
         let mut w = rt.port_writer();
-        w.set_sense(btn, ONE).unwrap(); // held
-        w.set_sense(en, ONE).unwrap(); // enable opens
+        w.set_sense(btn, ONE).unwrap();
+        w.set_sense(en, ONE).unwrap();
     }
     rt.loom();
     assert_eq!(rt.outbox().emits().len(), 0);

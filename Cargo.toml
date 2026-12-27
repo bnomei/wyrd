@@ -10,9 +10,7 @@ default-members = [
     "crates/wyrd-for-games-bevy",
     "crates/wyrd-for-games-macros",
 ]
-# The Moirai bridge is a Wyrd-owned integration harness with sibling path
-# dependencies.  It intentionally has its own workspace and is never part of
-# the publishable Wyrd release graph.
+# The unpublished Moirai bridge needs a sibling checkout and builds separately.
 exclude = ["integrations/wyrd-moirai"]
 
 [workspace.package]
@@ -30,16 +28,12 @@ libm = { version = "0.2.16", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 ron = { version = "0.12", default-features = false }
 serde_json = { version = "1", default-features = false, features = ["std"] }
-# Keep schema generation opt-in: it is only enabled by wyrd-for-games' `schema`
-# feature, never by the default or no_std feature sets.
 schemars = { version = "1.2.3", default-features = false, features = ["derive"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 
-# Preserve useful backtraces while substantially reducing the debug-info
-# footprint of normal development and test artifacts. Incremental compilation
-# remains enabled through Cargo's dev-profile default.
+# Keep file and line numbers in backtraces without full debug information.
 [profile.dev]
 debug = "line-tables-only"

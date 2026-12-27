@@ -1,7 +1,8 @@
 //! Tier C — puzzle composition.
 //!
-//! Combine edges, timers, flags, numeric transforms, commands, and the typed
-//! composer into reusable puzzle vocabulary.
+//! Combine edges, timers, and flags to control when a signal changes and how
+//! long it lasts. Then transform numeric inputs, emit commands, and build a
+//! graph with typed wires.
 
 pub mod c01_multi_switch_latch;
 pub mod c02_timed_hold;

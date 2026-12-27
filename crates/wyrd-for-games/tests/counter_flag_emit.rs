@@ -1,4 +1,4 @@
-//! Counter rising-edge, Flag toggle/reset, Emit rising-edge (step 1.3).
+//! A held trigger must not repeat an increment, toggle or command.
 
 mod common;
 
@@ -8,11 +8,9 @@ use wyrd::Weave;
 use wyrd::{BindOpts, Runtime};
 use wyrd::{FlagPriority, HostTime, KnotKind, ONE, ZERO};
 
-/// Whole-unit count from SignalOut (works for f32 and i32 Q paths via from_count).
 fn count_out(rt: &Runtime) -> i32 {
     use wyrd::from_count;
     let v = signal_out_value(rt, "count");
-    // Compare against from_count ladder so dual-path stays honest.
     for n in 0..64 {
         if v == from_count(n) {
             return n;

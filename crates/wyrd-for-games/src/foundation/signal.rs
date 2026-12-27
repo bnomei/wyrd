@@ -14,7 +14,7 @@ compile_error!("enable one of: feature \"signal-f32\", feature \"signal-i32\"");
 #[cfg(feature = "signal-f32")]
 pub type Signal = f32;
 
-/// Wire value type for the `signal-i32` Q16.16 compile-time path.
+/// Integer wire value: Q16 for levels and booleans, unscaled for counts.
 #[cfg(feature = "signal-i32")]
 pub type Signal = i32;
 
@@ -44,14 +44,12 @@ pub fn is_truthy(s: Signal) -> bool {
     s != ZERO
 }
 
-/// Encode a Boolean as exactly [`ZERO`] or [`ONE`] for bitwise gates and choice masks.
-/// The true encoding is `1.0` for f32 and `1 << 16` for Q16, unlike a whole count of one.
+/// Bitwise gates require [`ZERO`] or [`ONE`]. On the integer path, true
+/// is `1 << 16`, not the unscaled count `1`.
 #[inline]
 pub fn from_bool(value: bool) -> Signal {
     #[cfg(feature = "signal-f32")]
     {
-        // Integer conversion lets the compiler batch adjacent Boolean senses
-        // without branching on each host fact.
         f32::from(u8::from(value))
     }
     #[cfg(feature = "signal-i32")]
@@ -77,7 +75,8 @@ pub fn from_count(n: i32) -> Signal {
     }
 }
 
-/// Encode a level without clamping it to the unit interval.
+/// Encode a level without clamping it to the unit interval. The `f32` path
+/// preserves the input; the integer path scales by [`ONE`] and rounds to Q16.
 #[inline]
 pub fn from_level(x: f32) -> Signal {
     #[cfg(feature = "signal-f32")]
@@ -86,7 +85,6 @@ pub fn from_level(x: f32) -> Signal {
     }
     #[cfg(feature = "signal-i32")]
     {
-        // no_std nearest-int without `f32::round`
         let y = x * (ONE as f32);
         if y >= 0.0 {
             (y + 0.5) as i32
@@ -96,7 +94,8 @@ pub fn from_level(x: f32) -> Signal {
     }
 }
 
-/// Path-local mul (f32 `*`, i32 Q-mul). Prefer Calc knots in graphs.
+/// Multiply levels. Q16 products round toward negative infinity and saturate
+/// at the `i32` bounds; `f32` products use ordinary multiplication.
 #[inline]
 pub fn mul(a: Signal, b: Signal) -> Signal {
     #[cfg(feature = "signal-f32")]
@@ -111,7 +110,7 @@ pub fn mul(a: Signal, b: Signal) -> Signal {
     }
 }
 
-/// Divide two signals, returning [`ZERO`] for a zero divisor in either numeric mode.
+/// Divide levels, returning [`ZERO`] for a zero divisor in either numeric mode.
 ///
 /// Q16 division truncates toward zero and saturates at the `i32` bounds,
 /// including when dividing `i32::MIN` by `-ONE`.
@@ -143,8 +142,7 @@ pub fn div(a: Signal, b: Signal) -> Signal {
     }
 }
 
-/// `n / d`, dividing in 32 bits when both fit. Constrained 32-bit targets have no
-/// 64-bit divide instruction and call a software routine for the wide case.
+/// Unsigned quotient for Q16 and range calculations. Callers must rule out `d == 0`.
 #[cfg(feature = "signal-i32")]
 #[inline]
 pub(crate) fn div_u64(n: u64, d: u64) -> u64 {

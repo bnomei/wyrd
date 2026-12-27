@@ -1,8 +1,8 @@
-//! Host-facing tick: begin_frame → sample → loom → apply.
+//! [`tick_once`] samples a host, settles its runtime once and hands the
+//! resulting outbox back to the host.
 //!
-//! Dense ids only on the hot path (D-id-space / D-hostpath). Loom never sees
-//! engine types; apply maps the outbox into [`HostCommand`]s or host-local effects.
-//! Resolve `SenseId` / `HostPathId` once after bind — not each sample.
+//! A host can read the borrowed outbox directly or keep an owned list of
+//! [`HostCommand`]s. The handles in either form belong to that runtime.
 
 use std::vec::Vec;
 
@@ -13,33 +13,28 @@ use crate::runtime_impl::error::HandleError;
 use crate::runtime_impl::handles::{CmdId, HostPathId, SenseId};
 use crate::runtime_impl::outbox::{Outbox, PortWriter};
 
-/// Dense command emitted for host apply (from SignalOut / EmitCommand).
-///
-/// `SetLevel` is host pedagogy language for any SignalOut sample (full Signal).
+/// An outbox entry copied for later application by the host.
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum HostCommand {
-    /// Apply one `SignalOut` sample to a host-owned path.
+    /// Apply one `SignalOut` sample in its declared domain, including Bool or Count.
     SetLevel {
         /// Dense host path id for the signal sink.
         path: HostPathId,
-        /// Level sampled from the graph this frame.
+        /// Sample in the graph's signal encoding.
         value: Signal,
     },
-    /// Fire one capped `EmitCommand` with its optional payload.
+    /// Apply a command retained under the frame's emit cap.
     Emit {
         /// Dense command id interned at bind.
         cmd: CmdId,
-        /// Payload port value when the emit knot sampled one.
+        /// Payload port value, or zero when unwired.
         payload: Signal,
     },
 }
 
-/// Append outbox contents as dense host commands (signals then emits).
-///
-/// Prefer iterating [`Outbox::signals`] / [`Outbox::emits`] on the hottest
-/// paths; use this helper when a command list is convenient (tests, scripted
-/// hosts). Reuse `out` across ticks to avoid fresh allocation.
+/// Append all signal samples, then retained emits, preserving order within
+/// each list. This neither clears `out` nor records the dropped-emit count.
 pub fn append_commands(outbox: Outbox<'_>, out: &mut Vec<HostCommand>) {
     let signals = outbox.signals().iter().map(|s| HostCommand::SetLevel {
         path: s.path,
@@ -52,27 +47,28 @@ pub fn append_commands(outbox: Outbox<'_>, out: &mut Vec<HostCommand>) {
     out.extend(signals.chain(emits));
 }
 
-/// Map a loom outbox into a new command vec (allocates). See [`append_commands`].
+/// Collect commands in [`append_commands`] order into a new vector.
 pub fn outbox_to_commands(outbox: Outbox<'_>) -> Vec<HostCommand> {
     let mut cmds = Vec::new();
     append_commands(outbox, &mut cmds);
     cmds
 }
 
-/// Engine-neutral host: sample senses into a [`PortWriter`], apply outbox after loom.
-///
-/// Implement on a concrete type; do not use `dyn Host` on the hot path.
-/// Hold dense [`SenseId`]s on the host; do not call `Runtime::sense_id` every tick.
+/// Host boundary for [`tick_once`]. Resolve [`SenseId`]s against the runtime
+/// that will receive the writes.
 pub trait Host {
     /// Discrete frame time passed to [`Runtime::begin_frame`].
     fn time(&self) -> HostTime;
-    /// Write sense ports for this tick (dense `set_sense` only).
+    /// Write this tick's inputs. Omitted senses keep their previous values.
     fn sample_into(&mut self, ports: &mut PortWriter<'_>) -> Result<(), HandleError>;
-    /// Consume this frame's outbox after loom (signals, capped emits).
+    /// Apply the borrowed outbox after a successful sample and settle.
     fn apply(&mut self, outbox: Outbox<'_>);
 }
 
-/// One host tick: begin_frame → sample → loom → apply.
+/// Start a frame, sample inputs, settle once and apply the outbox.
+///
+/// If sampling fails, the new tick, cleared outbox and accepted writes
+/// remain in effect. Neither [`Runtime::loom`] nor [`Host::apply`] runs.
 pub fn tick_once(host: &mut impl Host, rt: &mut Runtime) -> Result<(), HandleError> {
     rt.begin_frame(host.time());
     {
@@ -84,10 +80,10 @@ pub fn tick_once(host: &mut impl Host, rt: &mut Runtime) -> Result<(), HandleErr
     Ok(())
 }
 
-/// No-op host (benches, placeholder worlds).
+/// Keep all held inputs and discard the outbox on each tick.
 #[derive(Clone, Debug, Default)]
 pub struct NullHost {
-    /// Monotonic tick counter returned by [`Host::time`] and advanced in [`Host::apply`].
+    /// Tick counter, incremented with wrapping arithmetic by [`Host::apply`].
     pub tick: u64,
 }
 
@@ -103,16 +99,11 @@ impl Host for NullHost {
     }
 }
 
-/// Scripted senses + recorded apply commands for deterministic replay tests.
+/// Replay ordered sense writes and record commands by tick.
 ///
-/// Hold dense [`SenseId`]s resolved after bind. Each frame is a **write list**
-/// (not a full port snapshot) applied in `sample_into` when
-/// `HostTime.tick == frame_index`. Missing sense keys **hold last** value
-/// (runtime does not clear senses each frame). Ticks past `frames.len()`
-/// write nothing (last values remain). Prefer setting every sense every frame
-/// in tests so scripts stay explicit.
-///
-/// After each tick, `commands` grows with that frame's outbox mapping.
+/// Frames are partial writes, not snapshots. After the last scripted frame,
+/// the runtime keeps settling with held inputs. Only [`Host::apply`] advances
+/// the script, so a sampling error leaves the same frame selected for retry.
 #[derive(Clone, Debug, Default)]
 pub struct ScriptedHost {
     /// Current frame index for [`Host::time`] (incremented in [`Host::apply`]).

@@ -1,4 +1,5 @@
-//! Behavioral coverage for authoring errors, pattern expansion, and budgets.
+//! Authoring diagnostics distinguish builder errors, invalid definitions
+//! and budget violations on otherwise valid weaves.
 
 use std::error::Error as _;
 
@@ -134,6 +135,7 @@ fn builder_reports_invalid_ids_exports_and_pattern_include_conflicts() {
 #[test]
 fn builder_enforces_knot_capacity_for_direct_and_pattern_additions() {
     let mut builder = WeaveBuilder::new("capacity").expect("valid builder");
+    // The builder checks the next zero-based index, not the final knot count.
     for index in 0..=u16::MAX {
         builder
             .knot(
@@ -410,6 +412,7 @@ fn comparison_domains_and_count_parameters_have_precise_errors() {
 
     #[cfg(feature = "signal-f32")]
     {
+        // The f32 cast rounds i32::MAX up to 2^31, just outside the Count range.
         assert!(matches!(
             Weave::try_from(def(
                 vec![knot(

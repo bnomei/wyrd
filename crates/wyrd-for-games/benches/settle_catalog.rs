@@ -1,4 +1,5 @@
-//! Catalog math settle: micro overhead probes + scaled chains (P0).
+//! Catalog benchmarks time frame setup, any sense writes, one loom and an
+//! outbox read per frame. Throughput counts frames, even for multi-frame cycles.
 
 #[path = "common.rs"]
 mod common;
@@ -63,7 +64,6 @@ fn settle_threshold(bencher: Bencher) {
     });
 }
 
-/// One Constant fan-out to `n` Not → SignalOut (wide, shallow).
 #[divan::bench(args = [8, 32])]
 fn settle_fanout_nots(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = fanout_nots(n);
@@ -76,7 +76,6 @@ fn settle_fanout_nots(bencher: Bencher, n: usize) {
     });
 }
 
-/// SignalIn → Map × n → Out. Args = number of Map knots.
 #[divan::bench(args = [16, 64])]
 fn settle_map_identity_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_map(n);
@@ -91,7 +90,6 @@ fn settle_map_identity_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// SignalIn → Digitize(steps=8) × n → Out.
 #[divan::bench(args = [16, 64])]
 fn settle_digitize_high_endpoint_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_digitize(n, 8);
@@ -100,15 +98,13 @@ fn settle_digitize_high_endpoint_chain(bencher: Bencher, n: usize) {
     bencher.counter(ItemsCount::new(1u64)).bench_local(|| {
         rt.begin_frame(HostTime { tick });
         tick = tick.wrapping_add(1);
-        // Level ONE so f32 and i32 both sit at the high end of ZERO..ONE
-        // (from_count(1) is ~0 on Q16, not equivalent to f32 1.0).
+        // `ONE` keeps every Digitize at the top of its range on both numeric paths.
         rt.port_writer().set_sense(id, ONE).unwrap();
         rt.loom();
         black_box(rt.outbox().signals()[0].value);
     });
 }
 
-/// SignalIn → Calc(Mul) × n with level ONE on `b` (i32 Q-mul safe).
 #[divan::bench(args = [16, 64])]
 fn settle_calc_mul_by_one_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_calc_mul(n);
@@ -123,7 +119,6 @@ fn settle_calc_mul_by_one_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// SignalIn → Sqrt × n → Out (positive input).
 #[divan::bench(args = [16, 64])]
 fn settle_sqrt_one_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_sqrt(n);
@@ -138,7 +133,6 @@ fn settle_sqrt_one_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// P1: SignalIn → Calc(Div) × n with ONE divisor (dual-path non-zero).
 #[divan::bench(args = [16, 64])]
 fn settle_calc_div_by_one_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_calc_div(n);
@@ -153,7 +147,6 @@ fn settle_calc_div_by_one_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Rising / Falling / Change pack over a complete low-high-low cycle.
 #[divan::bench]
 fn settle_edges_pack(bencher: Bencher) {
     let (_weave, mut rt) = edges_pack();
@@ -170,7 +163,6 @@ fn settle_edges_pack(bencher: Bencher) {
     });
 }
 
-/// Or / Xor / Select pack.
 #[divan::bench]
 fn settle_logic_pack(bencher: Bencher) {
     let (_weave, mut rt) = logic_pack();
@@ -199,7 +191,6 @@ fn settle_logic_pack(bencher: Bencher) {
     });
 }
 
-/// Neg → Clamp layers × n.
 #[divan::bench(args = [16, 64])]
 fn settle_clamp_neg_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_clamp_neg(n);
@@ -214,7 +205,6 @@ fn settle_clamp_neg_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// Compare(Gte, rhs_const=0) × n.
 #[divan::bench(args = [16, 64])]
 fn settle_compare_chain(bencher: Bencher, n: usize) {
     let (_weave, mut rt) = chain_compare(n);
@@ -229,7 +219,7 @@ fn settle_compare_chain(bencher: Bencher, n: usize) {
     });
 }
 
-/// First loom of a freshly bound OnStart graph.
+/// Prepare a fresh runtime outside timing so every iteration sees the OnStart pulse.
 #[divan::bench]
 fn settle_onstart_first_loom(bencher: Bencher) {
     let (_weave, mut probe) = onstart_out();

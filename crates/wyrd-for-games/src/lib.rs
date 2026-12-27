@@ -1,8 +1,8 @@
 //! Engine-neutral signal-graph game logic for Wyrd.
 //!
-//! Author an immutable [`Weave`], bind it to dense ids with [`Runtime`], then
-//! sample host senses and settle it once per frame. Use [`core`], [`graph`],
-//! and [`runtime`] when an explicit layer namespace is clearer.
+//! Author an immutable [`Weave`] and bind it to a [`Runtime`]. Each call to
+//! [`Runtime::loom`] advances the graph once, even at the same host tick.
+//! [`tick_once`] combines host sampling, one settle and output application.
 //!
 //! Use [`weave!`] for a complete graph or [`pattern!`] for a reusable fragment.
 //! Enable `declarations` for named modules with typed inputs and outputs. Bind
@@ -10,10 +10,8 @@
 //! to carry state across frames. Use [`Weave::compose`] when host data determines
 //! the graph's shape at run time.
 //!
-//! The crate root re-exports the common authoring and runtime vocabulary. The
-//! layer modules provide the same contracts grouped by intent. Implementation
-//! modules stay private so downstream code cannot depend on bind tables or
-//! runtime storage details:
+//! The crate root re-exports common types from [`core`], [`graph`] and
+//! [`runtime`]. The implementation modules are private:
 //!
 //! ```compile_fail
 //! use wyrd::runtime_impl::Runtime;
@@ -46,11 +44,8 @@ macro_rules! __declare {
     };
 }
 
-/// Engine path, typed sampling and evaluation handles, and allocation helpers
-/// for exported macros.
-///
-/// Expansions work with renamed dependencies and `no_std + alloc` callers.
-/// Handwritten code should use the crate root instead.
+/// Exported macros resolve engine types and allocation helpers here, even
+/// with a renamed dependency or a `no_std` caller. Not for handwritten code.
 #[doc(hidden)]
 pub mod __private {
     pub use crate as api;
@@ -85,10 +80,10 @@ pub mod core {
 pub mod graph {
     //! Weave authoring, validation, patterns, and serialization codecs.
     //!
-    //! Author immutable [`Weave`] graphs with open string ids, validate structure
-    //! and budgets, then hand the weave to [`crate::Runtime::bind`]. Optional
-    //! `serde-ron`, `serde-json`, and `schema` features add load/save and JSON
-    //! Schema tooling with validate-on-decode.
+    //! Building a [`Weave`] or decoding it with `serde-ron` or `serde-json`
+    //! checks graph structure. [`crate::Runtime::bind`] enforces the host's
+    //! budget. Use [`validate_report`] to check limits and collect warnings
+    //! without binding.
 
     #[cfg(feature = "serde-json")]
     pub use crate::authoring::{from_json, to_json, JsonCodecError};
@@ -106,8 +101,7 @@ pub mod graph {
     };
     /// JSON Schema traits and macros for recipe tooling.
     ///
-    /// Available only with the opt-in `schema` feature, which also enables
-    /// `std` and `serde` while preserving default and no_std dependencies.
+    /// The `schema` feature also enables `std` and `serde`.
     #[cfg(feature = "schema")]
     pub use schemars::{schema_for, JsonSchema};
 }
@@ -115,10 +109,9 @@ pub mod graph {
 pub mod runtime {
     //! Runtime binding, host integration, and output collection.
     //!
-    //! Lifecycle: bind a validated weave, sample host senses each frame, settle
-    //! once with [`Runtime::loom`], apply [`Outbox`] effects, and optionally
-    //! snapshot or restore continuation state. The hot path uses dense handles
-    //! only — no engine types or string lookups after bind.
+    //! Resolve names once per [`Runtime`] and reuse the handles across frames.
+    //! [`Runtime::restore`] preserves them; a new instance of the same
+    //! [`CompiledWeave`] needs its own handles.
 
     pub use crate::runtime_impl::{
         append_commands, outbox_to_commands, tick_once, BindError, BindOpts, BindRestoreError,

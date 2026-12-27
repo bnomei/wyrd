@@ -1,4 +1,4 @@
-//! Regression coverage for loom paths not represented by the smaller catalog tests.
+//! Signal-domain conversions, Level arithmetic and gate input ordering after a loom.
 
 mod common;
 

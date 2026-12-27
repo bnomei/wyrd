@@ -1,7 +1,7 @@
 //! # D01: Shrine chamber
 //!
-//! Combine a multi-object unlock, a latched gate, a continuous bridge target,
-//! and a one-shot room-transition request in one chamber graph.
+//! Latch the gate open when both pads are occupied and the relic is in place.
+//! The bridge target follows the lever independently of the gate.
 //!
 //! ```
 //! use wyrd::{
@@ -104,8 +104,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Wyrd owns the deterministic decisions. The host reads the gate and bridge
-//! targets, performs movement and collision, handles the transition request,
-//! and persists whatever progress the game design requires.
+//! `exit_ready` requires both an open gate and a player at the exit. Each
+//! rising edge requests one transition; staying at the exit does not repeat
+//! the request. The host moves the gate and bridge, handles collision, and
+//! decides whether to change rooms.
 //!
 //! Next: [D02: Checkpoints and authored starting state](super::d02_checkpoints_and_presets).

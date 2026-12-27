@@ -1,9 +1,8 @@
 //! Static port tables for each [`KnotKind`].
 //!
-//! Builder checks, validation and binding resolve names to the same dense
-//! [`PortSlot`] values. Inputs occupy the first slots so a compiled step can
-//! gather them without overwriting outputs. Unsupported And/Or arities yield
-//! an empty table for validation to reject.
+//! Builder checks, validation and binding share the same [`PortSlot`] values.
+//! Slots are contiguous, with all inputs before the outputs. The scheduler
+//! uses that boundary to locate each knot's first output.
 
 use crate::foundation::ids::PortSlot;
 use crate::foundation::kind::{KnotKind, SignalDomain, TimerMode};
@@ -26,7 +25,8 @@ pub struct PortInfo {
     pub dir: PortDir,
     /// Author/catalog port name (for example `"in"`, `"out"`).
     pub name: &'static str,
-    /// Whether validate requires an incoming thread or pattern export.
+    /// Default wiring requirement. A `Compare` with `rhs_const` may omit
+    /// `rhs`; a `Random` with `require_gate` must connect `gate`.
     pub required: bool,
 }
 
@@ -68,7 +68,7 @@ const OUT_ONLY: &[PortInfo] = &[pout(0, "out")];
 const IN_OUT: &[PortInfo] = &[pin(0, "in", true), pout(1, "out")];
 const COMPARE: &[PortInfo] = &[
     pin(0, "lhs", true),
-    // Catalog marks required; validate relaxes when `rhs_const` is set.
+    // `rhs_const` overrides the operand, not the catalog slot or its domain.
     pin(1, "rhs", true),
     pout(2, "out"),
 ];
@@ -130,7 +130,8 @@ const AND4: &[PortInfo] = &[
     pout(4, "out"),
 ];
 
-/// Static port table for a kind. Empty for unsupported And/Or arity.
+/// Static port table in slot order. `And` and `Or` return an empty table
+/// for arities outside `1..=4`.
 pub fn ports_of(kind: &KnotKind) -> &'static [PortInfo] {
     match kind {
         KnotKind::Constant { .. } => OUT_ONLY,

@@ -1,6 +1,7 @@
 //! # A02: Two-plate door
 //!
-//! Combine two Boolean senses and expose a door request owned by the host.
+//! A sense is an input the host samples for the graph. `door.open` is true
+//! only when both plate senses are true in the same frame.
 //!
 //! ```
 //! use wyrd::{weave, tick_once, BindOpts, KnotKind, Runtime, ScriptedHost, SignalDomain, ONE, ZERO};
@@ -37,7 +38,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The graph decides whether the door should open. The host applies that
-//! request to its animation, collision, and persistence systems.
+//! `door.open` is a signal, not a command. The host gets a value on both
+//! frames, including `ZERO` when only one plate is active.
 //!
 //! Next: [`a03_bind_sample_loom`](super::a03_bind_sample_loom).

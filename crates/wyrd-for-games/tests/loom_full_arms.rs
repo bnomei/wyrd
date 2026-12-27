@@ -1,4 +1,5 @@
-//! Drive every remaining loom eval arm via real builder → bind → loom → outbox.
+//! Check arithmetic, comparisons and state transitions through SignalOut
+//! samples rather than inspecting intermediate knot state.
 
 mod common;
 
@@ -201,8 +202,8 @@ fn map_abs_neg_calc_all() {
     rt.begin_frame(HostTime { tick: 0 });
     rt.loom();
     assert_eq!(signal_out_value(&rt, "abs"), from_count(4));
-    assert_eq!(signal_out_value(&rt, "neg"), from_count(4)); // -(-4) under f32; under i32 saturating_neg of -4 = 4
-    assert_eq!(signal_out_value(&rt, "map"), from_count(40)); // 4 maps to 40
+    assert_eq!(signal_out_value(&rt, "neg"), from_count(4));
+    assert_eq!(signal_out_value(&rt, "map"), from_count(40));
     assert_eq!(signal_out_value(&rt, "add"), from_count(5));
     assert_eq!(signal_out_value(&rt, "sub"), from_count(1));
     assert_eq!(signal_out_value(&rt, "mul"), from_count(6));
@@ -466,7 +467,7 @@ fn map_zero_span_and_delay_one() {
             KnotKind::Map {
                 domain: SignalDomain::Count,
                 in_min: from_count(0),
-                in_max: from_count(0), // zero span
+                in_max: from_count(0),
                 out_min: from_count(7),
                 out_max: from_count(9),
             },
@@ -496,7 +497,7 @@ fn map_zero_span_and_delay_one() {
     rt.begin_frame(HostTime { tick: 0 });
     rt.loom();
     assert_eq!(signal_out_value(&rt, "y"), from_count(7));
-    assert_eq!(signal_out_value(&rt, "d"), ZERO); // delay 1
+    assert_eq!(signal_out_value(&rt, "d"), ZERO);
     rt.begin_frame(HostTime { tick: 1 });
     rt.loom();
     assert_eq!(signal_out_value(&rt, "d"), from_count(1));

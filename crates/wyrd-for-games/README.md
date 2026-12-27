@@ -58,20 +58,20 @@ For a tracer, call `weave.resolved_port_domains()` once before bind. For knot `i
 
 ```text
 let mut runtime = Runtime::bind(weave, BindOpts::default())?;
-// Once: resolve SenseId / HostPathId for the hot path.
+// Resolve plate_id and the host's output handles once per runtime.
 
 // Each frame:
 runtime.begin_frame(HostTime { tick });
 {
     let mut ports = runtime.port_writer();
-    ports.set_sense(plate_id, value)?; // SenseId — never a string on the hot path.
+    ports.set_sense(plate_id, value)?;
 }
 runtime.loom();
 for signal in runtime.outbox().signals() {
-    // signal.path: HostPathId → runtime.path_name(signal.path) when needed.
+    // Apply signal.value to the host target identified by signal.path.
 }
 for command in runtime.outbox().emits() {
-    // command.cmd: CmdId
+    // Dispatch command.cmd with command.payload before starting the next frame.
 }
 ```
 

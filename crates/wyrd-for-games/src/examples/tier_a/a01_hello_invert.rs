@@ -1,7 +1,7 @@
 //! # A01: Hello, invert
 //!
-//! Build the smallest useful [`Weave`](crate::Weave): a true constant flows
-//! through `Not` and becomes a false signal for the host.
+//! Build a [`Weave`](crate::Weave) that inverts a Boolean constant. The `knots`
+//! declare the source, inverter, and host output. The `threads` connect their ports.
 //!
 //! ```
 //! use wyrd::{weave, BindOpts, HostTime, KnotKind, Runtime, SignalDomain, ONE, ZERO};
@@ -26,7 +26,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! `Runtime::loom` settles the immutable graph once. The host then reads the
-//! typed outbox; Wyrd does not mutate game objects itself.
+//! `Runtime::bind` prepares the graph for evaluation. After `loom` settles
+//! the frame, the host reads `ZERO` (false) at `debug.inverted` in the outbox.
 //!
 //! Next: [`a02_two_plate_and`](super::a02_two_plate_and).

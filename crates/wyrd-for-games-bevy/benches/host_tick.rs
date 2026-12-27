@@ -1,4 +1,5 @@
-//! Bevy headless host tick (sample → loom → apply) — f32 only.
+//! Headless Bevy ticks on an already bound door graph. Each timed tick includes
+//! writing the plate resource, running `App::update` and querying the door.
 
 use bevy::prelude::*;
 use divan::counter::ItemsCount;
@@ -97,7 +98,7 @@ fn setup_app() -> App {
     app
 }
 
-/// One Bevy `update()` with both plates high (door open path).
+/// Hold the door open across updates without a state transition.
 #[divan::bench]
 fn bevy_door_tick_both(bencher: Bencher) {
     let mut app = setup_app();

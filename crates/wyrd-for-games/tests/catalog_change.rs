@@ -1,5 +1,3 @@
-//! Catalog: Change.
-
 mod common;
 
 use common::signal_out_value;
@@ -31,7 +29,7 @@ fn change_either_edge() {
     rt.begin_frame(HostTime { tick: 0 });
     rt.port_writer().set_sense(id, ONE).unwrap();
     rt.loom();
-    assert!(is_truthy(signal_out_value(&rt, "y"))); // 0→1
+    assert!(is_truthy(signal_out_value(&rt, "y")));
 
     rt.begin_frame(HostTime { tick: 1 });
     rt.port_writer().set_sense(id, ONE).unwrap();
@@ -41,5 +39,5 @@ fn change_either_edge() {
     rt.begin_frame(HostTime { tick: 2 });
     rt.port_writer().set_sense(id, ZERO).unwrap();
     rt.loom();
-    assert!(is_truthy(signal_out_value(&rt, "y"))); // 1→0
+    assert!(is_truthy(signal_out_value(&rt, "y")));
 }

@@ -377,7 +377,7 @@ fn last_uses_source_order_not_value_or_label_order() {
             .collect();
         let result = c.last("choose", &fallback, &rows)?;
         let index = c.last("index", &no_row, &indices)?;
-        // These values are not constants. They must settle before the choice.
+        // The reversed choice must read the Neg outputs, not their constant inputs.
         let mut negated = Vec::new();
         for (label, _, value, _) in &inputs {
             negated.push(c.neg(format!("{label}-negated"), value)?);
@@ -666,7 +666,8 @@ fn wide_choices_match_a_plain_scan() {
             .map(|i| rt.sense_id(&format!("fact-{i}")).unwrap())
             .collect();
         let out = port_slot(&KnotKind::Select, "out").unwrap();
-        // Finish with adjacent pairs to isolate matches far apart in the table.
+        // After the dense frames, move a single adjacent pair across the table
+        // so a stale match from a later row would change the winner.
         let mut noise = 0x9e37_79b9_u32;
         for frame in 0..40 {
             let facts: Vec<bool> = (0..count)
@@ -703,8 +704,8 @@ fn wide_choices_match_a_plain_scan() {
                 "{count} rows, frame {frame}"
             );
             assert_eq!(signal_out_truthy(&rt, "matched"), last.is_some());
-            // Rows select in groups of four after the fallback. A group starts
-            // from its first value, whether or not that row holds.
+            // The fallback occupies the first slot of the first group of four.
+            // Later groups start with a row value even when that row doesn't match.
             if frame % 8 == 0 {
                 for i in (0..count).filter(|i| (i + 1) % 4 != 0) {
                     let start = (i + 1) / 4 * 4;

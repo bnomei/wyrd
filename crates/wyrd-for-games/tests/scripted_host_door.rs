@@ -1,4 +1,4 @@
-//! ScriptedHost: deterministic two-plate door without Bevy.
+//! The scripted host receives one `SetLevel` per frame, even when the door is closed.
 
 use wyrd::SignalDomain;
 use wyrd::Weave;

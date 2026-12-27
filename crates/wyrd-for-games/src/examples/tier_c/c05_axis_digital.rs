@@ -42,6 +42,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Use the held output for state and the crossing output for one-shot actions.
+//! `pressed` stays high at the threshold. `just_pressed` pulses only on the
+//! crossing. The example compares raw values; on Q16, `from_count(5)` is
+//! five raw units. Use [`from_level`](crate::from_level) for an axis and
+//! threshold expressed in level units.
 //!
 //! Next: [`c06_map_remap`](super::c06_map_remap).

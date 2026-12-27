@@ -26,7 +26,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! `FedCountdown` resets when feeding stops, which makes it a compact “hold to
-//! complete” primitive.
+//! Unlike a latch, `FedCountdown` resets as soon as the plate stops feeding
+//! it. Stepping off the plate clears `unlocked` even after the hold completes.
 //!
 //! Next: [`c03_press_n_then_window`](super::c03_press_n_then_window).

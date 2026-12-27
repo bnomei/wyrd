@@ -1,4 +1,5 @@
-//! Timer PulseHold + FedCountdown (step 1.1).
+//! PulseHold runs to expiry even after release. FedCountdown needs
+//! consecutive high samples and goes inactive when the feed drops.
 
 mod common;
 
@@ -78,13 +79,13 @@ fn fed_countdown_active_after_n_feed_ticks() {
     let mut rt = Runtime::bind(weave.clone(), BindOpts::default()).unwrap();
 
     loom_tick(&mut rt, 0, "plate", ONE);
-    assert!(!signal_out_truthy(&rt, "active")); // rem 3→2
+    assert!(!signal_out_truthy(&rt, "active"));
     loom_tick(&mut rt, 1, "plate", ONE);
-    assert!(!signal_out_truthy(&rt, "active")); // 2→1
+    assert!(!signal_out_truthy(&rt, "active"));
     loom_tick(&mut rt, 2, "plate", ONE);
-    assert!(signal_out_truthy(&rt, "active")); // 1→0, done
+    assert!(signal_out_truthy(&rt, "active"));
     loom_tick(&mut rt, 3, "plate", ONE);
-    assert!(signal_out_truthy(&rt, "active")); // stay done while fed
+    assert!(signal_out_truthy(&rt, "active"));
 
     loom_tick(&mut rt, 4, "plate", ZERO);
     assert!(!signal_out_truthy(&rt, "active"));
